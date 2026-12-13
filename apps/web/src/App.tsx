@@ -143,7 +143,7 @@ export default function App() {
   const [exportUrl, setExportUrl] = useState<string | null>(null);
   const [benchmark, setBenchmark] = useState<BenchmarkSummary | null>(null);
   const [statusNote, setStatusNote] = useState(
-    'Phase 1 NLE Studio ready. Generate Demo Clips or drop MP4s to edit.',
+    'Ready — Load Sample Project or drop MP4 videos to start editing.',
   );
   const [telemetry, setTelemetry] = useState<PreviewTelemetry>({
     backend: 'probing...',
@@ -2124,36 +2124,37 @@ export default function App() {
     >
       <header className="topbar">
         <div className="brand">
-          <span className="brand-badge">PHASE 4 PRO STUDIO</span>
-          <strong>EditGo NLE</strong>
-          <span style={{ color: 'var(--muted)', fontSize: 12 }}>Rev #{timeline.revision}</span>
+          <span className="brand-logo" aria-hidden="true">E</span>
+          <span className="brand-title">EditGo</span>
+          <span className="brand-sub">Studio</span>
         </div>
 
         <form className="copilot-form" onSubmit={handleCopilotSubmit}>
+          <span aria-hidden="true" style={{ fontSize: 13 }}>✨</span>
           <input
             className="copilot-input"
-            placeholder='AI Copilot: "warm cinema", "speed 1.5x", "split"'
+            placeholder='Ask AI: "warm cinema", "speed 1.5x", "split"...'
             value={copilotPrompt}
             onChange={(e) => setCopilotPrompt(e.target.value)}
           />
-          <button type="submit" className="warm" disabled={!hasDecodeReadyClips}>
-            Run AI DSL
+          <button type="submit" className="warm mini-btn pill-cta" disabled={!hasDecodeReadyClips}>
+            Apply AI
           </button>
         </form>
 
         <div className="actions">
           <button
             onClick={() => void handleCloudSignIn()}
-            title="Cloud Auth & Pro Credits"
+            title="Cloud Account & AI Credits"
           >
-            {cloudUser ? `☁ ${cloudUser.credits} cr` : 'Sign In (Cloud)'}
+            {cloudUser ? `☁ ${cloudUser.credits} cr` : 'Sign In'}
           </button>
 
           <button
             onClick={() => void handleCloudSync()}
             title="Sync Project to Cloud"
           >
-            {cloudSyncedRev > 0 ? `Synced #${cloudSyncedRev}` : 'Cloud Sync'}
+            {cloudSyncedRev > 0 ? `Synced #${cloudSyncedRev}` : 'Sync'}
           </button>
 
           <button
@@ -2162,20 +2163,22 @@ export default function App() {
               setIsGuestReview(false);
               setReviewOpen(true);
             }}
-            title="Client Review Mode & Time-Stamped Markers"
+            title="Client Review & Feedback Markers"
           >
             Review {(timeline.reviewMarkers?.length ?? 0) > 0 ? `(${timeline.reviewMarkers!.length})` : ''}
           </button>
+
+          <span className="topbar-divider" aria-hidden="true" />
 
           <select
             aria-label="Canvas Aspect Ratio"
             value={aspectPreset}
             onChange={(e) => handleAspectChange(e.target.value as AspectPreset)}
           >
-            <option value="16:9">16:9 (1920×1080)</option>
-            <option value="9:16">9:16 (1080×1920)</option>
-            <option value="1:1">1:1 (1080×1080)</option>
-            <option value="4:3">4:3 (1440×1080)</option>
+            <option value="16:9">16:9 Wide</option>
+            <option value="9:16">9:16 Reels</option>
+            <option value="1:1">1:1 Square</option>
+            <option value="4:3">4:3 Classic</option>
           </select>
 
           <button
@@ -2188,7 +2191,7 @@ export default function App() {
             disabled={sessionRef.current.undoCount() === 0}
             title="Undo (Ctrl+Z)"
           >
-            Undo ({sessionRef.current.undoCount()})
+            ↶ {sessionRef.current.undoCount() > 0 ? sessionRef.current.undoCount() : ''}
           </button>
 
           <button
@@ -2201,15 +2204,11 @@ export default function App() {
             disabled={sessionRef.current.redoCount() === 0}
             title="Redo (Ctrl+Shift+Z)"
           >
-            Redo ({sessionRef.current.redoCount()})
-          </button>
-
-          <button onClick={handleRunBenchmark} disabled={!hasDecodeReadyClips || Boolean(busyMessage)}>
-            Benchmark
+            ↷ {sessionRef.current.redoCount() > 0 ? sessionRef.current.redoCount() : ''}
           </button>
 
           <button
-            className="primary"
+            className="primary pill-cta"
             onClick={handleExportWorker}
             disabled={!hasDecodeReadyClips || exportProgress !== null}
           >
@@ -2273,7 +2272,6 @@ export default function App() {
           selectedTrackKind={selectedFound?.track.kind ?? null}
           playheadUs={playheadUs}
           timeline={timeline}
-          statusNote={statusNote}
           busyMessage={busyMessage}
           exportUrl={exportUrl}
           benchmark={benchmark}
@@ -2490,6 +2488,8 @@ export default function App() {
           onAutoMatchShotColor={() => void handleAutoMatchShotColor()}
           canMulticamSync={mediaBin.filter((a) => a.spec.type === 'video').length >= 2}
           onMulticamSync={handleMulticamSync}
+          hasClips={hasDecodeReadyClips}
+          onRunBenchmark={() => void handleRunBenchmark()}
         />
       </div>
 
@@ -2513,6 +2513,13 @@ export default function App() {
         onAddTransition={handleAddTransition}
         onTrimStart={handleTrimStart}
       />
+
+      <footer className="status-footer">
+        <span>
+          <strong>{busyMessage ? 'Working:' : 'Status:'}</strong> {busyMessage || statusNote}
+        </span>
+        <span>Space Play • B Split • J/K/L Shuttle • Ctrl+Z Undo</span>
+      </footer>
 
       <ClientReviewModal
         isOpen={reviewOpen}

@@ -19,6 +19,25 @@ interface TimelinePaneProps {
   onTrimStart: (clipId: string, edge: 'left' | 'right', clientX: number) => void;
 }
 
+function friendlyTrackName(kind: string, id: string): string {
+  switch (kind) {
+    case 'video':
+      return 'Main Video';
+    case 'overlay':
+      return 'Overlay / PIP';
+    case 'adjustment':
+      return 'Filter / LUT';
+    case 'text':
+      return 'Text & Captions';
+    case 'sticker':
+      return 'Stickers';
+    case 'audio':
+      return 'Audio & SFX';
+    default:
+      return id;
+  }
+}
+
 export function TimelinePane({
   timeline,
   playheadUs,
@@ -91,7 +110,7 @@ export function TimelinePane({
       <div className="timeline-toolbar">
         <div className="toolbar-group">
           <button onClick={onSplit} disabled={!selectedClipId && durationUs === 0} title="Split at Playhead (B)">
-            ✂ Split (B)
+            ✂ Split
           </button>
           <button onClick={onFreezeFrame} disabled={durationUs === 0} title="Insert 1.5s Freeze Frame at Playhead">
             ❄ Freeze
@@ -100,10 +119,10 @@ export function TimelinePane({
             ⧉ Duplicate
           </button>
           <button onClick={onDelete} disabled={!selectedClipId} title="Ripple Delete (Del)">
-            🗑 Ripple Delete
+            🗑 Delete
           </button>
           <button className="warm" onClick={onAddAdjustmentLut} disabled={durationUs === 0}>
-            + Adjustment LUT
+            + Filter LUT
           </button>
           <button onClick={onAddTextClip}>+ Text</button>
           {mainClips.length >= 2 && (
@@ -133,9 +152,9 @@ export function TimelinePane({
             <span className="pill ok">⇄ {mainTransitions[0].type}</span>
           )}
           {beatMarkers.length > 0 && (
-            <span className="pill ok">♪ {beatMarkers.length} Beats</span>
+            <span className="pill ok">♪ {beatMarkers.length} beats</span>
           )}
-          <span style={{ fontSize: 12, color: 'var(--muted)' }}>Zoom</span>
+          <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>Zoom</span>
           <button className="mini-btn" onClick={() => setPxPerSec((z) => Math.max(60, z - 30))}>
             −
           </button>
@@ -149,9 +168,9 @@ export function TimelinePane({
         <div className="track-headers">
           <div className="ruler-spacer">Tracks</div>
           {timeline.tracks.map((tr) => (
-            <div key={tr.id} className="track-label">
-              <strong>{tr.id}</strong>
-              <span>{tr.kind}{tr.isMagnetic ? ' • mag' : ''}</span>
+            <div key={tr.id} className="track-label" title={tr.id}>
+              <span className={`track-dot ${tr.kind}`} />
+              <span>{friendlyTrackName(tr.kind, tr.id)}</span>
             </div>
           ))}
         </div>

@@ -38,7 +38,6 @@ interface InspectorPanelProps {
   selectedTrackKind: string | null;
   playheadUs: number;
   timeline: TimelineDoc;
-  statusNote: string;
   busyMessage: string | null;
   exportUrl: string | null;
   benchmark: BenchmarkSummary | null;
@@ -86,6 +85,8 @@ interface InspectorPanelProps {
   onAutoMatchShotColor: () => void;
   canMulticamSync: boolean;
   onMulticamSync: (mode: 'split' | 'active_speaker') => void;
+  hasClips?: boolean;
+  onRunBenchmark?: () => void;
 }
 
 function SpeedCurvePreview({ preset }: { preset: SpeedCurvePreset }) {
@@ -128,7 +129,6 @@ export function InspectorPanel({
   selectedTrackKind,
   playheadUs,
   timeline,
-  statusNote,
   busyMessage,
   exportUrl,
   benchmark,
@@ -176,6 +176,8 @@ export function InspectorPanel({
   onAutoMatchShotColor,
   canMulticamSync,
   onMulticamSync,
+  hasClips,
+  onRunBenchmark,
 }: InspectorPanelProps) {
   const [tab, setTab] = useState<InspectorTab>('transform');
   const [hslChannel, setHslChannel] = useState<HslChannel>('red');
@@ -208,9 +210,12 @@ export function InspectorPanel({
   return (
     <aside className="nle-pane inspector-pane">
       <div className="pane-header">
-        <span>Inspector {selectedClip ? `— ${selectedClip.id}` : ''}</span>
+        <span>
+          Properties{' '}
+          {selectedClip && <span className="pane-sub">• {selectedClip.id}</span>}
+        </span>
         <button className="mini-btn" onClick={onToggleAudioMute}>
-          {audioMuted ? 'Audio: Muted' : '48kHz Audio'}
+          {audioMuted ? '🔇 Muted' : '🔊 Audio On'}
         </button>
       </div>
 
@@ -219,13 +224,13 @@ export function InspectorPanel({
           Transform
         </button>
         <button className={`tab-btn ${tab === 'color' ? 'active' : ''}`} onClick={() => setTab('color')}>
-          Color/LUT
+          Color
         </button>
         <button className={`tab-btn ${tab === 'mask' ? 'active' : ''}`} onClick={() => setTab('mask')}>
-          Mask/Blend
+          Cutout
         </button>
         <button className={`tab-btn ${tab === 'text_ai' ? 'active' : ''}`} onClick={() => setTab('text_ai')}>
-          Text &amp; AI
+          Audio &amp; AI
         </button>
       </div>
 
@@ -264,7 +269,7 @@ export function InspectorPanel({
               <label>
                 <span>{row.label}</span>
                 <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <strong>{row.fmt}</strong>
+                  <span className="value-chip">{row.fmt}</span>
                   <button
                     className={`kf-btn ${hasKfAtPlayhead(row.key) ? 'active' : ''}`}
                     title={`Toggle ${row.label} keyframe at playhead`}
@@ -292,7 +297,7 @@ export function InspectorPanel({
               <div className="slider-row">
                 <label>
                   <span>Speed</span>
-                  <strong>{selectedClip.speed.toFixed(2)}x</strong>
+                  <span className="value-chip">{selectedClip.speed.toFixed(2)}x</span>
                 </label>
                 <input
                   type="range"
@@ -351,9 +356,9 @@ export function InspectorPanel({
       {tab === 'color' && (selectedClip && isVisual ? (
         <div className="inspector-section">
           <div className="section-title-row">
-            <h3>Primary Color &amp; .cube LUT</h3>
+            <h3>Color Grading &amp; LUT</h3>
             <label className="file-btn mini-btn">
-              Import .cube
+              Load .cube LUT
               <input
                 type="file"
                 accept=".cube"
@@ -363,8 +368,8 @@ export function InspectorPanel({
             </label>
           </div>
           <div className="color-match-box">
-            <div style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 4 }}>
-              AI Shot-to-Shot Color Match {colorReferenceLabel ? `(${colorReferenceLabel})` : ''}
+            <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginBottom: 6 }}>
+              Shot Color Match {colorReferenceLabel ? `• Ref: ${colorReferenceLabel}` : ''}
             </div>
             <div style={{ display: 'flex', gap: 6 }}>
               <button
@@ -644,22 +649,24 @@ export function InspectorPanel({
 
       {tab === 'text_ai' && (
         <div className="inspector-section">
-          <h3>Typography &amp; Edge Audio AI</h3>
+          <h3>Captions &amp; Audio AI</h3>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 10 }}>
             <button className="primary full-btn" onClick={onAddTextClip}>
-              + Add Text Caption at Playhead
+              + Add Text Caption
             </button>
             <button className="warm full-btn" onClick={onAutoCaptions}>
-              💬 Auto-Captions (Karaoke Preset)
+              💬 Auto-Captions
             </button>
-            <button className="warm full-btn" onClick={onDetectBeats}>
-              ♪ Detect Audio Beat Markers
-            </button>
-            <button className="warm full-btn" onClick={onAutoDuckAudio}>
-              🔉 Auto Audio Ducking (48kHz)
-            </button>
-            <button className="warm full-btn" onClick={onTrimSilenceVad}>
-              ✂ Auto-Trim Silence (VAD)
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button className="mini-btn" style={{ flex: 1, justifyContent: 'center' }} onClick={onDetectBeats}>
+                ♪ Beat Markers
+              </button>
+              <button className="mini-btn" style={{ flex: 1, justifyContent: 'center' }} onClick={onAutoDuckAudio}>
+                🔉 Auto Duck
+              </button>
+            </div>
+            <button className="mini-btn full-btn" onClick={onTrimSilenceVad}>
+              ✂ Remove Silent Pauses
             </button>
             <div style={{ display: 'flex', gap: 6 }}>
               <button
@@ -668,7 +675,7 @@ export function InspectorPanel({
                 disabled={!cloudSignedIn}
                 onClick={() => onCloudWhisperCaptions('en')}
               >
-                ☁ Whisper EN
+                ☁ Captions (EN)
               </button>
               <button
                 className="mini-btn"
@@ -676,31 +683,13 @@ export function InspectorPanel({
                 disabled={!cloudSignedIn}
                 onClick={() => onCloudWhisperCaptions('bn')}
               >
-                ☁ Whisper BN
+                ☁ Captions (BN)
               </button>
-            </div>
-            <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
-              <button
-                className="mini-btn"
-                style={{ flex: 1, justifyContent: 'center' }}
-                onClick={onExportEditgoBundle}
-              >
-                Export .editgo
-              </button>
-              <label className="file-btn mini-btn" style={{ flex: 1, justifyContent: 'center' }}>
-                Import .editgo
-                <input
-                  type="file"
-                  accept=".editgo,.json"
-                  hidden
-                  onChange={(e) => onImportEditgoBundle(e.target.files?.[0])}
-                />
-              </label>
             </div>
           </div>
 
-          <div style={{ borderTop: '1px solid var(--panel-border)', paddingTop: 8, marginBottom: 10 }}>
-            <h3 style={{ marginBottom: 6 }}>Multi-Cam Audio Sync (48kHz)</h3>
+          <div style={{ borderTop: '1px solid var(--panel-border)', paddingTop: 9, marginBottom: 10 }}>
+            <h3 style={{ marginBottom: 6 }}>Multi-Cam Audio Sync</h3>
             <div style={{ display: 'flex', gap: 6 }}>
               <button
                 className="mini-btn"
@@ -709,7 +698,7 @@ export function InspectorPanel({
                 onClick={() => onMulticamSync('split')}
                 title="Align camera angles via 48kHz cross-correlation into Split-Screen"
               >
-                2-Up Split Sync
+                2-Up Split
               </button>
               <button
                 className="warm mini-btn"
@@ -718,8 +707,30 @@ export function InspectorPanel({
                 onClick={() => onMulticamSync('active_speaker')}
                 title="Align camera angles & auto-cut by active speaker"
               >
-                Active-Speaker Cut
+                Auto-Switch
               </button>
+            </div>
+          </div>
+
+          <div style={{ borderTop: '1px solid var(--panel-border)', paddingTop: 9, marginBottom: 10 }}>
+            <h3 style={{ marginBottom: 6 }}>Project Bundle (.editgo)</h3>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                className="mini-btn"
+                style={{ flex: 1, justifyContent: 'center' }}
+                onClick={onExportEditgoBundle}
+              >
+                Save .editgo
+              </button>
+              <label className="file-btn mini-btn" style={{ flex: 1, justifyContent: 'center' }}>
+                Open .editgo
+                <input
+                  type="file"
+                  accept=".editgo,.json"
+                  hidden
+                  onChange={(e) => onImportEditgoBundle(e.target.files?.[0])}
+                />
+              </label>
             </div>
           </div>
 
@@ -804,48 +815,44 @@ export function InspectorPanel({
         </div>
       )}
 
-      {benchmark && (
+      {exportUrl && (
         <div className="inspector-section">
-          <h3>Phase 0/1/2 Benchmark</h3>
-          <div style={{ fontSize: 12, lineHeight: 1.5 }}>
-            <div>Short-GOP Key Seek: <strong>{benchmark.keyframeSeekMs} ms</strong></div>
-            <div>Multi-Track Exact: <strong>{benchmark.avgSeekMs} ms</strong></div>
-            <div>Avg GPU Pass: <strong>{benchmark.avgGpuMs} ms</strong></div>
-            <div>
-              Gate:{' '}
-              <strong style={{ color: benchmark.passed ? 'var(--ok)' : 'var(--warn)' }}>
-                {benchmark.passed ? 'PASS' : 'MEASURED'}
-              </strong>
-            </div>
-          </div>
+          <h3>Export Ready</h3>
+          <a
+            href={exportUrl}
+            download="editgo_studio_1080p60.mp4"
+            className="file-btn full-btn"
+            style={{ textDecoration: 'none', borderColor: 'var(--ok)', color: '#86efac', justifyContent: 'center' }}
+          >
+            ⬇ Download Exported MP4
+          </a>
         </div>
       )}
 
-      <div className="inspector-section">
-        <h3>Status &amp; Export</h3>
-        <div style={{ fontSize: 12, color: 'var(--muted)', lineHeight: 1.45 }}>
-          {busyMessage || statusNote}
-        </div>
-        {exportUrl && (
-          <div style={{ marginTop: 8 }}>
-            <a
-              href={exportUrl}
-              download="editgo_studio_1080p60.mp4"
-              className="file-btn"
-              style={{ textDecoration: 'none', borderColor: 'var(--ok)', color: '#86efac' }}
-            >
-              Download Exported MP4
-            </a>
-          </div>
-        )}
-      </div>
-
-      <details>
-        <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--muted)' }}>
-          Canonical Timeline JSON (Rev #{timeline.revision})
+      <details style={{ marginTop: 4 }}>
+        <summary style={{ cursor: 'pointer', fontSize: 11.5, color: 'var(--muted)' }}>
+          Diagnostics &amp; Project Data (Rev #{timeline.revision})
         </summary>
-        <div className="json-box" style={{ marginTop: 8 }}>
-          {JSON.stringify(timeline, null, 2)}
+        <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {onRunBenchmark && (
+            <button className="mini-btn" onClick={onRunBenchmark} disabled={!hasClips || Boolean(busyMessage)}>
+              Run Performance Benchmark
+            </button>
+          )}
+          {benchmark && (
+            <div style={{ fontSize: 11.5, lineHeight: 1.55, color: 'var(--text-secondary)' }}>
+              <div>Key Seek: <strong>{benchmark.keyframeSeekMs} ms</strong> • Exact: <strong>{benchmark.avgSeekMs} ms</strong></div>
+              <div>
+                GPU Pass: <strong>{benchmark.avgGpuMs} ms</strong> •{' '}
+                <strong style={{ color: benchmark.passed ? 'var(--ok)' : 'var(--warn)' }}>
+                  {benchmark.passed ? 'PASS' : 'MEASURED'}
+                </strong>
+              </div>
+            </div>
+          )}
+          <div className="json-box">
+            {JSON.stringify(timeline, null, 2)}
+          </div>
         </div>
       </details>
     </aside>

@@ -68,7 +68,7 @@ export function MediaBin({
   return (
     <aside className="nle-pane media-bin">
       <div className="pane-header">
-        <span>Studio Library</span>
+        <span>Library</span>
         <span className="pane-count">{assets.length}</span>
       </div>
 
@@ -100,38 +100,40 @@ export function MediaBin({
               onClick={onGenerateBundle}
               disabled={Boolean(busyMessage) || !webcodecsOk}
             >
-              + Multi-Track Demo Clips
+              + Load Sample Project
             </button>
 
-            <label className="file-btn full-btn">
-              Import Local MP4(s)
-              <input
-                type="file"
-                accept="video/mp4,video/*"
-                multiple
-                hidden
-                onChange={(e) => onImportFiles(e.target.files)}
-              />
-            </label>
-
-            {assets.some((a) => a.spec.type === 'video') && (
-              <label className="file-btn full-btn" title="Match original 4K/HD source file by SHA-256">
-                Relink Original (SHA-256)
+            <div className="bin-row-btns">
+              <label className="file-btn">
+                + Import Video
                 <input
                   type="file"
                   accept="video/mp4,video/*"
                   multiple
                   hidden
-                  onChange={(e) => onRelinkFiles(e.target.files)}
+                  onChange={(e) => onImportFiles(e.target.files)}
                 />
               </label>
-            )}
+
+              {assets.some((a) => a.spec.type === 'video') && (
+                <label className="file-btn" title="Match original 4K/HD source file by SHA-256">
+                  Relink Source
+                  <input
+                    type="file"
+                    accept="video/mp4,video/*"
+                    multiple
+                    hidden
+                    onChange={(e) => onRelinkFiles(e.target.files)}
+                  />
+                </label>
+              )}
+            </div>
           </div>
 
           <div className="asset-list">
             {assets.length === 0 ? (
               <div className="empty-hint">
-                Drop MP4 files anywhere or click <strong>+ Multi-Track Demo Clips</strong>.
+                Drop MP4 videos anywhere or click <strong>Load Sample Project</strong> to start editing in seconds.
               </div>
             ) : (
               assets.map((item) => {
@@ -160,8 +162,8 @@ export function MediaBin({
                     )}
                     {item.spec.type === 'video' && (
                       <div className="asset-btns">
-                        <button onClick={() => onAppendToTrack(item.id, 'video')}>+ Main</button>
-                        <button onClick={() => onAppendToTrack(item.id, 'overlay')}>+ PIP</button>
+                        <button onClick={() => onAppendToTrack(item.id, 'video')}>+ Main Track</button>
+                        <button onClick={() => onAppendToTrack(item.id, 'overlay')}>+ Overlay</button>
                       </div>
                     )}
                   </div>
@@ -227,9 +229,8 @@ export function MediaBin({
               className={`asset-card effect-card ${activeEffect === fx.id ? 'selected-fx' : ''}`}
               disabled={!hasClips}
               onClick={() => onApplyVideoEffect(fx.id, activeEffectIntensity)}
-              style={{ textAlign: 'left', flexDirection: 'column', alignItems: 'flex-start' }}
             >
-              <strong style={{ fontSize: 12 }}>{fx.title}</strong>
+              <strong style={{ fontSize: 12.5 }}>{fx.title}</strong>
               <span style={{ fontSize: 11, color: 'var(--muted)' }}>{fx.desc}</span>
             </button>
           ))}
