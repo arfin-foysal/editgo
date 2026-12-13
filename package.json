@@ -5,15 +5,18 @@
   "description": "EditGo — AI-first cross-platform pro video editor (iOS, Android, PC Web)",
   "workspaces": [
     "packages/*",
-    "apps/*"
+    "apps/*",
+    "services/*"
   ],
   "scripts": {
     "build:engine": "make -C engine all",
     "test:engine": "make -C engine test",
     "test:schema": "node --test packages/schema/test/schema.test.mjs",
+    "test:api": "node --test services/api/test/api.test.mjs",
+    "dev:api": "npm --workspace=@editgo/api run start",
     "dev:web": "npm --workspace=@editgo/web run dev",
     "build:web": "npm --workspace=@editgo/web run build",
-    "test": "npm run test:engine && npm run test:schema",
+    "test": "npm run test:engine && npm run test:schema && npm run test:api",
     "clean": "make -C engine clean"
   }
 }

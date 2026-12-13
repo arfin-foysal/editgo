@@ -1,6 +1,6 @@
 # EditGo — Project Status & Engineering Log
 
-**Current Phase:** Phase 2 — PC Web Pro Controls & Edge Audio AI Implemented & Verified (Mobile & Cloud AI Pending)
+**Current Phase:** Phase 3 — Cloud Sync, Credits, AI Copilot & `.editgo` Backend Implemented & Verified (Mobile `apps/mobile/` Pending)
 **Last Updated:** 2026-12-13
 
 ---
@@ -11,9 +11,21 @@
 - [AGENTS.md](./AGENTS.md) — Workspace rules configured
 - `.agents/skills/` — Development skills configured (`editgo-phase0-poc`, `editgo-schema-and-dsl`, `editgo-render-pipeline`)
 - `engine/` — **C++20 Core Engine + Serialization + DSL + C ABI + Emscripten WASM (`editgo_core.wasm`, `81.57 kB` gzipped) + 10 Host Tests Passing**
-- `packages/schema/` — **@editgo/schema Runtime Validator + 4 Node Tests Passing**
-- `apps/web/` — **Phase 2 PC Web Pro NLE Studio (Keyframes + Bezier, Merged Shader Color/.cube LUT/Masks/Blend, Text Track, Edge Audio AI, Proxy + Export Workers) Verified in Chrome (`http://127.0.0.1:5173/`)**
-- `apps/mobile/`, `services/` — Pending Mobile (Phase 0/1/2) & Cloud Backend (Phase 3+)
+- `packages/schema/`, `packages/ai-client/` — **@editgo/schema (4 Tests) + @editgo/ai-client Shared SDK Passing**
+- `services/api/`, `services/gpu-workers/` — **Phase 3 Cloud Sync API (`409` Revision Conflict Guard, Auth/Account Delete, Idempotent Credits + Auto-Refund, SHA-256 Cache, AI Copilot DSL, Whisper BN/EN, Templates) + 3 API Integration Tests Passing**
+- `apps/web/` — **Phase 0–3 PC Web Pro Studio Verified in Chrome (`http://127.0.0.1:5173/` + `/v1` API proxy to `:8787`)**
+- `apps/mobile/` — Pending Mobile (React Native + Android Media3/GLES + iOS AVFoundation/Metal)
+
+---
+
+## Phase 3 Progress (Cloud AI, Sync & Monetization)
+- [x] **Backend API (`services/api/src/server.mjs`) & GPU Workers (`services/gpu-workers/src/index.mjs`):**
+  - Auth session upgrade + mandatory `DELETE /v1/account` data purge + `GET /v1/entitlements` (Free `1080p60` vs Pro `4k60`, 7-day offline grace).
+  - Monotonic `revision` sync guard (`PUT /v1/projects/:id` returns `409 Conflict` with server timeline on stale revision) + `POST /v1/bundles/validate` path-traversal check.
+  - Idempotent credit reserve/commit + auto-refund on worker failure + SHA-256 audio hash caching (0 extra credits on repeat) + temporary audio purge.
+  - AI Copilot LLM-to-DSL compiler (`POST /v1/ai/copilot`) + Creator Templates (`GET /v1/templates`).
+- [x] **Shared Client (`packages/ai-client/src/index.mjs`) & Web Integration:** 16kHz mono audio-only uploader (`packAudioOnlyPayload`), Cloud Sign-In/Credits, Cloud Sync + 409 Conflict Modal (*Keep Both as Copy / Use Cloud / Push Local*), Cloud Whisper EN/BN captions, and sanitized `.editgo` export/import. Verified in Chrome (`0` app errors; 1st Whisper EN `-2 cr`, 2nd Whisper EN `SHA-256 cache hit: 0 credits`).
+- [ ] **Next Targets:** Mobile Apps (`apps/mobile/`), Phase 4 Pro Scopes / Multi-Cam / Client Review Mode, and production Postgres/Redis + GPU container deployment.
 
 ---
 

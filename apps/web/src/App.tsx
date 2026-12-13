@@ -1,3 +1,5 @@
+import { EditGoCloudClient, type CloudUser } from '@editgo/ai-client';
+import { validateTimeline } from '@editgo/schema';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   computeWaveformPeaks,
@@ -70,6 +72,7 @@ export default function App() {
   const audioEngineRef = useRef(new MasterAudioEngine());
   const wasmRef = useRef<WasmCoreBridge | null>(null);
   const customLutRef = useRef<CustomLutUpload | null>(null);
+  const cloudClientRef = useRef(new EditGoCloudClient(''));
 
   const [caps, setCaps] = useState<WebCapabilities | null>(null);
   const [timeline, setTimeline] = useState<TimelineDoc>(() => sessionRef.current.snapshot());
@@ -81,6 +84,12 @@ export default function App() {
   const [copilotPrompt, setCopilotPrompt] = useState('');
   const [easingKind, setEasingKind] = useState<EasingKind>('ease_in_out');
   const [customLutName, setCustomLutName] = useState<string | null>(null);
+  const [cloudUser, setCloudUser] = useState<CloudUser | null>(null);
+  const [cloudSyncedRev, setCloudSyncedRev] = useState<number>(0);
+  const [syncConflict, setSyncConflict] = useState<{
+    serverRevision: number;
+    serverTimeline: TimelineDoc;
+  } | null>(null);
 
   const [playheadUs, setPlayheadUs] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -1123,41 +1132,57 @@ export default function App() {
     setStatusNote(`Added ${type} transition (450ms) between ${cA.id} & ${cB.id}.`);
   };
 
-  const handleCopilotSubmit = (e: React.FormEvent) => {
+  const handleCopilotSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const prompt = copilotPrompt.trim().toLowerCase();
+    const prompt = copilotPrompt.trim();
     if (!prompt) return;
 
     const targetId = selectedClipId ?? timeline.tracks[0]?.clips[0]?.id;
-    const commands: Array<Record<string, unknown>> = [];
-    if (prompt.includes('warm') || prompt.includes('lut') || prompt.includes('cinema')) {
-      commands.push({
-        op: 'add_adjustment_layer',
-        startUs: 0,
-        durationUs: 'timeline_end',
-        lutId: 'warm_cinema_01',
-        intensity: 0.85,
+
+    // Prefer Cloud LLM->DSL endpoint when signed in; fall back to local Phase 1 parser offline
+    let batch: { transactionId: string; summary: string; commands: Array<Record<string, unknown>> } | null = null;
+    if (cloudUser) {
+      const apiRes = await cloudClientRef.current.requestCopilotDsl(prompt, {
+        mainTrackId: 'trk_main',
+        selectedClipId: targetId,
+        playheadUs: playheadRef.current,
       });
-    }
-    if (prompt.includes('speed') && targetId) {
-      const m = prompt.match(/([0-9]+(?:\.[0-9]+)?)x?/);
-      const speed = m ? Math.max(0.25, Math.min(4, parseFloat(m[1]))) : 1.5;
-      commands.push({ op: 'set_clip_speed', clipId: targetId, speed });
-    }
-    if (prompt.includes('split') && targetId) {
-      commands.push({ op: 'split_clip', clipId: targetId, splitAtUs: playheadRef.current });
+      if (apiRes.ok && apiRes.data?.batch) {
+        batch = apiRes.data.batch;
+      }
     }
 
-    if (commands.length === 0) {
-      setStatusNote('Try prompts like: "warm cinema", "speed 1.5x", or "split".');
-      return;
+    if (!batch) {
+      const lower = prompt.toLowerCase();
+      const commands: Array<Record<string, unknown>> = [];
+      if (lower.includes('warm') || lower.includes('lut') || lower.includes('cinema')) {
+        commands.push({
+          op: 'add_adjustment_layer',
+          startUs: 0,
+          durationUs: 'timeline_end',
+          lutId: 'warm_cinema_01',
+          intensity: 0.85,
+        });
+      }
+      if (lower.includes('speed') && targetId) {
+        const m = lower.match(/([0-9]+(?:\.[0-9]+)?)x?/);
+        const speed = m ? Math.max(0.25, Math.min(4, parseFloat(m[1]))) : 1.5;
+        commands.push({ op: 'set_clip_speed', clipId: targetId, speed });
+      }
+      if (lower.includes('split') && targetId) {
+        commands.push({ op: 'split_clip', clipId: targetId, splitAtUs: playheadRef.current });
+      }
+      if (commands.length === 0) {
+        setStatusNote('Try prompts like: "warm cinema", "speed 1.5x", or "split".');
+        return;
+      }
+      batch = {
+        transactionId: `tx_${Date.now()}`,
+        summary: `AI Copilot: ${prompt}`,
+        commands,
+      };
     }
 
-    const batch = {
-      transactionId: `tx_${Date.now()}`,
-      summary: `AI Copilot: ${copilotPrompt}`,
-      commands,
-    };
     const res = sessionRef.current.executeDslBatch(batch);
     if (res.ok) {
       if (wasmRef.current) {
@@ -1166,9 +1191,130 @@ export default function App() {
       syncUiFromSession(false);
       scheduleScrub(playheadRef.current);
       setCopilotPrompt('');
-      setStatusNote(`AI Copilot applied ${commands.length} DSL command(s) atomically.`);
+      setStatusNote(
+        `${batch.summary} (${batch.commands.length} DSL command(s) atomically${cloudUser ? ' via Cloud AI' : ''}).`,
+      );
     } else {
       setStatusNote(`AI Copilot error: ${res.error}`);
+    }
+  };
+
+  const handleCloudSignIn = async () => {
+    const res = await cloudClientRef.current.signIn('creator@editgo.app', 'google', 'pro');
+    if (res.ok && res.data?.user) {
+      setCloudUser(res.data.user);
+      setStatusNote(`Signed in as ${res.data.user.email} (Pro • ${res.data.user.credits} credits).`);
+    } else {
+      setStatusNote('Cloud API unreachable (start services/api on :8787).');
+    }
+  };
+
+  const handleCloudSync = async () => {
+    if (!cloudUser) {
+      await handleCloudSignIn();
+      return;
+    }
+    const snap = sessionRef.current.snapshot();
+    const res = await cloudClientRef.current.syncProject(snap.projectId, snap, cloudSyncedRev);
+    if (res.status === 409 && res.data?.serverTimeline) {
+      setSyncConflict({
+        serverRevision: res.data.serverRevision ?? 1,
+        serverTimeline: res.data.serverTimeline as TimelineDoc,
+      });
+      setStatusNote(`Sync conflict detected (server rev #${res.data.serverRevision}). Choose resolution.`);
+      return;
+    }
+    if (res.ok && typeof res.data?.revision === 'number') {
+      setCloudSyncedRev(res.data.revision);
+      setStatusNote(`Cloud Sync OK (server rev #${res.data.revision}).`);
+    } else {
+      setStatusNote(`Cloud Sync error: ${res.data?.error || res.status}`);
+    }
+  };
+
+  const handleCloudWhisperCaptions = async (lang: 'en' | 'bn') => {
+    const pcm = audioPcmRef.current;
+    if (!pcm || !cloudUser) return;
+    setStatusNote(`Uploading audio-only stream for Cloud Whisper (${lang.toUpperCase()})...`);
+    const res = await cloudClientRef.current.submitAudioAiJob({
+      taskType: 'whisper_captions',
+      language: lang,
+      left48k: pcm.left,
+      right48k: pcm.right,
+    });
+    if (!res.ok) {
+      setStatusNote(`Cloud Whisper error: ${res.status}`);
+      return;
+    }
+    const result = res.data.job.result as {
+      captions?: Array<{ startUs: number; durationUs: number; text: string }>;
+    };
+    const captions = result?.captions ?? [];
+    sessionRef.current.applyEdit((draft) => {
+      let txtTrack = draft.tracks.find((t) => t.kind === 'text');
+      if (!txtTrack) {
+        txtTrack = { id: 'trk_txt1', kind: 'text', isMagnetic: false, clips: [] };
+        draft.tracks.push(txtTrack);
+      }
+      txtTrack.clips = captions.map((c, idx) => ({
+        id: `wcap_${idx + 1}`,
+        assetId: '',
+        startUs: c.startUs,
+        durationUs: c.durationUs,
+        sourceInUs: 0,
+        sourceOutUs: c.durationUs,
+        speed: 1,
+        effects: [],
+        textStyle: {
+          text: c.text,
+          fontSize: 52,
+          color: '#fde047',
+          strokeColor: '#000000',
+          pillBg: 'rgba(15, 23, 42, 0.85)',
+        },
+        keyframes: { posY: [{ timeUs: 0, value: -0.68 }] },
+      }));
+    });
+    setCloudUser((u) => (u ? { ...u, credits: res.data.creditsRemaining } : u));
+    syncUiFromSession(true);
+    scheduleScrub(playheadRef.current);
+    setStatusNote(
+      `Cloud Whisper (${lang.toUpperCase()}) generated ${captions.length} captions (${res.data.job.cacheHit ? 'SHA-256 cache hit: 0 credits' : `${res.data.job.creditsCharged} credits`}).`,
+    );
+  };
+
+  const handleExportEditgoBundle = () => {
+    const snap = sessionRef.current.snapshot();
+    const manifest = {
+      format: 'editgo-bundle-v1',
+      exportedAt: new Date().toISOString(),
+      timeline: snap,
+    };
+    const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${snap.projectId}.editgo`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setStatusNote(`Exported sanitized .editgo project manifest (${snap.projectId}.editgo).`);
+  };
+
+  const handleImportEditgoBundle = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text()) as { timeline?: TimelineDoc };
+      const tl = parsed.timeline ?? (parsed as unknown as TimelineDoc);
+      const check = validateTimeline(tl, { strictBundleUris: true });
+      if (!check.ok) {
+        setStatusNote(`Rejected unsafe .editgo bundle: ${check.errors.join('; ')}`);
+        return;
+      }
+      sessionRef.current.replaceTimeline(tl);
+      syncUiFromSession(true);
+      setStatusNote(`Imported sanitized .editgo bundle (${tl.projectId}).`);
+    } catch (err) {
+      setStatusNote(`Invalid .editgo file: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -1331,6 +1477,20 @@ export default function App() {
         </form>
 
         <div className="actions">
+          <button
+            onClick={() => void handleCloudSignIn()}
+            title="Cloud Auth & Pro Credits"
+          >
+            {cloudUser ? `☁ ${cloudUser.credits} cr` : 'Sign In (Cloud)'}
+          </button>
+
+          <button
+            onClick={() => void handleCloudSync()}
+            title="Sync Project to Cloud"
+          >
+            {cloudSyncedRev > 0 ? `Synced #${cloudSyncedRev}` : 'Cloud Sync'}
+          </button>
+
           <select
             aria-label="Canvas Aspect Ratio"
             value={aspectPreset}
@@ -1598,6 +1758,10 @@ export default function App() {
           onTrimSilenceVad={handleTrimSilenceVad}
           onAutoDuckAudio={handleAutoDuckAudio}
           onAutoCaptions={handleAutoCaptions}
+          cloudSignedIn={Boolean(cloudUser)}
+          onCloudWhisperCaptions={(lang) => void handleCloudWhisperCaptions(lang)}
+          onExportEditgoBundle={handleExportEditgoBundle}
+          onImportEditgoBundle={(f) => void handleImportEditgoBundle(f)}
         />
       </div>
 
@@ -1620,6 +1784,63 @@ export default function App() {
         onAddTransition={handleAddTransition}
         onTrimStart={handleTrimStart}
       />
+
+      {syncConflict && (
+        <div className="modal-backdrop" role="dialog" aria-label="Cloud Sync Conflict">
+          <div className="modal-card">
+            <h3 style={{ marginTop: 0 }}>Sync Conflict Detected</h3>
+            <p style={{ fontSize: 13, color: 'var(--muted)', lineHeight: 1.5 }}>
+              Cloud project is at <strong>revision #{syncConflict.serverRevision}</strong>, while
+              your last synced baseline was <strong>#{cloudSyncedRev}</strong>. Choose how to
+              resolve without losing work:
+            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <button
+                className="primary"
+                onClick={async () => {
+                  const copyId = `${sessionRef.current.snapshot().projectId}_copy_${Date.now() % 10000}`;
+                  const copyDoc = { ...sessionRef.current.snapshot(), projectId: copyId };
+                  const r = await cloudClientRef.current.syncProject(copyId, copyDoc, 0);
+                  setSyncConflict(null);
+                  if (r.ok) {
+                    setStatusNote(`Saved local edits as new cloud copy (${copyId}).`);
+                  }
+                }}
+              >
+                Keep Both as Copy
+              </button>
+              <button
+                onClick={() => {
+                  sessionRef.current.replaceTimeline(syncConflict.serverTimeline);
+                  setCloudSyncedRev(syncConflict.serverRevision);
+                  syncUiFromSession(true);
+                  setSyncConflict(null);
+                  setStatusNote(`Loaded Cloud revision #${syncConflict.serverRevision}.`);
+                }}
+              >
+                Use Cloud Version (#{syncConflict.serverRevision})
+              </button>
+              <button
+                onClick={async () => {
+                  const snap = sessionRef.current.snapshot();
+                  const r = await cloudClientRef.current.syncProject(
+                    snap.projectId,
+                    snap,
+                    syncConflict.serverRevision,
+                  );
+                  setSyncConflict(null);
+                  if (r.ok && typeof r.data?.revision === 'number') {
+                    setCloudSyncedRev(r.data.revision);
+                    setStatusNote(`Overwrote cloud at rev #${r.data.revision}.`);
+                  }
+                }}
+              >
+                Push Local Over Cloud
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

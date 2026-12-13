@@ -1,0 +1,17 @@
+{
+  "name": "@editgo/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/server.mjs"
+  },
+  "scripts": {
+    "start": "node src/main.mjs",
+    "test": "node --test test/api.test.mjs"
+  },
+  "dependencies": {
+    "@editgo/gpu-workers": "*",
+    "@editgo/schema": "*"
+  }
+}

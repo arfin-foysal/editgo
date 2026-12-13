@@ -65,6 +65,10 @@ interface InspectorPanelProps {
   onTrimSilenceVad: () => void;
   onAutoDuckAudio: () => void;
   onAutoCaptions: () => void;
+  cloudSignedIn: boolean;
+  onCloudWhisperCaptions: (lang: 'en' | 'bn') => void;
+  onExportEditgoBundle: () => void;
+  onImportEditgoBundle: (file: File | undefined) => void;
 }
 
 function BezierCurvePreview({ easing }: { easing: EasingKind }) {
@@ -120,6 +124,10 @@ export function InspectorPanel({
   onTrimSilenceVad,
   onAutoDuckAudio,
   onAutoCaptions,
+  cloudSignedIn,
+  onCloudWhisperCaptions,
+  onExportEditgoBundle,
+  onImportEditgoBundle,
 }: InspectorPanelProps) {
   const [tab, setTab] = useState<InspectorTab>('transform');
   const [hslChannel, setHslChannel] = useState<HslChannel>('red');
@@ -490,6 +498,42 @@ export function InspectorPanel({
             <button className="warm full-btn" onClick={onTrimSilenceVad}>
               ✂ Auto-Trim Silence (VAD)
             </button>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                className="mini-btn"
+                style={{ flex: 1, justifyContent: 'center' }}
+                disabled={!cloudSignedIn}
+                onClick={() => onCloudWhisperCaptions('en')}
+              >
+                ☁ Whisper EN
+              </button>
+              <button
+                className="mini-btn"
+                style={{ flex: 1, justifyContent: 'center' }}
+                disabled={!cloudSignedIn}
+                onClick={() => onCloudWhisperCaptions('bn')}
+              >
+                ☁ Whisper BN
+              </button>
+            </div>
+            <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+              <button
+                className="mini-btn"
+                style={{ flex: 1, justifyContent: 'center' }}
+                onClick={onExportEditgoBundle}
+              >
+                Export .editgo
+              </button>
+              <label className="file-btn mini-btn" style={{ flex: 1, justifyContent: 'center' }}>
+                Import .editgo
+                <input
+                  type="file"
+                  accept=".editgo,.json"
+                  hidden
+                  onChange={(e) => onImportEditgoBundle(e.target.files?.[0])}
+                />
+              </label>
+            </div>
           </div>
 
           {selectedClip?.textStyle && (

@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@editgo/ai-client": "*",
     "@editgo/schema": "*",
     "mp4-muxer": "^5.2.2",
     "mp4box": "^2.6.0",
