@@ -1,0 +1,19 @@
+{
+  "name": "editgo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "EditGo — AI-first cross-platform pro video editor (iOS, Android, PC Web)",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build:engine": "make -C engine all",
+    "test:engine": "make -C engine test",
+    "test:schema": "node --test packages/schema/test/schema.test.mjs",
+    "dev:web": "npm --workspace=@editgo/web run dev",
+    "build:web": "npm --workspace=@editgo/web run build",
+    "test": "npm run test:engine && npm run test:schema",
+    "clean": "make -C engine clean"
+  }
+}

@@ -1,0 +1,28 @@
+# Build artifacts
+build/
+dist/
+out/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.wasm
+!apps/web/src/wasm/editgo_core.wasm
+*.js.mem
+
+# Node / JS
+node_modules/
+.pnpm-store/
+*.tsbuildinfo
+
+# Mobile native
+apps/mobile/android/.gradle/
+apps/mobile/android/build/
+apps/mobile/ios/Pods/
+apps/mobile/ios/build/
+
+# IDE / OS
+.DS_Store
+.vscode/
+.idea/

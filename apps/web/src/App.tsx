@@ -1,0 +1,1625 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  computeWaveformPeaks,
+  decodeAudioTo48kStereo,
+  generateSynthetic48kAudio,
+  MasterAudioEngine,
+  type StereoPcm48k,
+} from './audioEngine';
+import { probeCapabilities, type WebCapabilities } from './capabilities';
+import { InspectorPanel, type BenchmarkSummary } from './components/InspectorPanel';
+import { MediaBin, type MediaAssetItem } from './components/MediaBin';
+import { PreviewMonitor, type PreviewTelemetry } from './components/PreviewMonitor';
+import { TimelinePane } from './components/TimelinePane';
+import {
+  detectAudioBeatsUs,
+  detectSilenceSegments,
+  generateAudioDuckingKeyframes,
+  generateTimedCaptionsFromAudio,
+} from './edgeAudioAi';
+import { loadDraftFromStorage, saveDraftToStorage } from './draftStore';
+import {
+  createGpuCompositor,
+  type CustomLutUpload,
+  type GpuCompositor,
+  type LayerRenderInput,
+} from './gpuRenderer';
+import { lutTo2DAtlasRgba8, parseCubeLut } from './lutParser';
+import {
+  demuxMp4,
+  generateSyntheticPipMp4,
+  generateSyntheticTestMp4,
+  type DemuxedMp4Track,
+} from './mp4Demuxer';
+import {
+  computeSha256Hex,
+  importMediaToOpfs,
+  readOpfsRelative,
+  saveProxyToOpfs,
+} from './opfsStore';
+import { ScrubDecoderPool } from './scrubDecoder';
+import {
+  ASPECT_DIMENSIONS,
+  createEmptyHsl,
+  DEFAULT_CHROMA_KEY,
+  DEFAULT_COLOR_GRADE,
+  DEFAULT_MASK,
+  evaluateTimelineAt,
+  findClipInTimeline,
+  getTimelineDurationUs,
+  repackMagneticTrack,
+  setClipScalarProp,
+  toggleClipKeyframeAt,
+  WebTimelineSession,
+  type AspectPreset,
+  type EasingKind,
+  type TimelineDoc,
+  type TransitionKind,
+} from './timelineEngine';
+import { WasmCoreBridge } from './wasmEngine';
+
+export default function App() {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const compositorRef = useRef<GpuCompositor | null>(null);
+  const sessionRef = useRef(new WebTimelineSession());
+  const assetTracksRef = useRef(new Map<string, DemuxedMp4Track>());
+  const proxyTracksRef = useRef(new Map<string, DemuxedMp4Track>());
+  const proxyWorkersRef = useRef(new Map<string, Worker>());
+  const decoderPoolRef = useRef(new ScrubDecoderPool());
+  const audioPcmRef = useRef<StereoPcm48k | null>(null);
+  const audioEngineRef = useRef(new MasterAudioEngine());
+  const wasmRef = useRef<WasmCoreBridge | null>(null);
+  const customLutRef = useRef<CustomLutUpload | null>(null);
+
+  const [caps, setCaps] = useState<WebCapabilities | null>(null);
+  const [timeline, setTimeline] = useState<TimelineDoc>(() => sessionRef.current.snapshot());
+  const [mediaBin, setMediaBin] = useState<MediaAssetItem[]>([]);
+  const [waveformPeaks, setWaveformPeaks] = useState<number[]>([]);
+  const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+  const [aspectPreset, setAspectPreset] = useState<AspectPreset>('16:9');
+  const [safeZoneOn, setSafeZoneOn] = useState(false);
+  const [copilotPrompt, setCopilotPrompt] = useState('');
+  const [easingKind, setEasingKind] = useState<EasingKind>('ease_in_out');
+  const [customLutName, setCustomLutName] = useState<string | null>(null);
+
+  const [playheadUs, setPlayheadUs] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [shuttleRate, setShuttleRate] = useState(1);
+  const [audioMuted, setAudioMuted] = useState(false);
+  const [busyMessage, setBusyMessage] = useState<string | null>(null);
+  const [exportProgress, setExportProgress] = useState<number | null>(null);
+  const [exportUrl, setExportUrl] = useState<string | null>(null);
+  const [benchmark, setBenchmark] = useState<BenchmarkSummary | null>(null);
+  const [statusNote, setStatusNote] = useState(
+    'Phase 1 NLE Studio ready. Generate Demo Clips or drop MP4s to edit.',
+  );
+  const [telemetry, setTelemetry] = useState<PreviewTelemetry>({
+    backend: 'probing...',
+    wasmStatus: 'loading...',
+    wasmLoadMs: 0,
+    gpuFrameMs: 0,
+    seekLatencyMs: 0,
+    avSyncOffsetMs: 0,
+    fps: 0,
+    entryMs: 0,
+    heapMb: null,
+  });
+
+  const playheadRef = useRef(0);
+  const isPlayingRef = useRef(false);
+  const shuttleRateRef = useRef(1);
+  const scrubBusyRef = useRef(false);
+  const pendingScrubUsRef = useRef<number | null>(null);
+
+  const syncUiFromSession = useCallback((syncWasm = false) => {
+    const snap = sessionRef.current.snapshot();
+    setTimeline(snap);
+    saveDraftToStorage(snap);
+    if (syncWasm && wasmRef.current) {
+      wasmRef.current.loadJson(JSON.stringify(snap), false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const audioEng = audioEngineRef.current;
+
+    (async () => {
+      const probed = await probeCapabilities();
+      if (cancelled) return;
+      setCaps(probed);
+      await audioEng.init();
+
+      const savedDraft = loadDraftFromStorage();
+      if (savedDraft) {
+        sessionRef.current.replaceTimeline(savedDraft);
+        setTimeline(savedDraft);
+
+        // Auto-restore cached OPFS originals and proxies across page reloads
+        const restoredBin: MediaAssetItem[] = [];
+        for (const [assetId, spec] of Object.entries(savedDraft.assets)) {
+          if (spec.type !== 'video') continue;
+          let hasAnyTrack = false;
+          const origBuf = await readOpfsRelative(spec.sourceUri);
+          if (origBuf) {
+            try {
+              const demuxed = await demuxMp4(origBuf);
+              assetTracksRef.current.set(assetId, demuxed);
+              hasAnyTrack = true;
+              if (!audioPcmRef.current) {
+                const pcm =
+                  (await decodeAudioTo48kStereo(origBuf)) ??
+                  generateSynthetic48kAudio(demuxed.durationUs);
+                audioPcmRef.current = pcm;
+                audioEngineRef.current.loadPcm(pcm);
+                setWaveformPeaks(computeWaveformPeaks(pcm));
+              }
+            } catch {
+              // Ignore corrupt cached entry
+            }
+          }
+          if (spec.proxyUri) {
+            const proxyBuf = await readOpfsRelative(spec.proxyUri);
+            if (proxyBuf) {
+              try {
+                const demuxedProxy = await demuxMp4(proxyBuf);
+                proxyTracksRef.current.set(assetId, demuxedProxy);
+                hasAnyTrack = true;
+              } catch {
+                // Ignore
+              }
+            }
+          }
+          restoredBin.push({
+            id: assetId,
+            name: spec.sourceUri.split('/').pop() || assetId,
+            spec,
+            storedInOpfs: hasAnyTrack,
+            proxyProgress: spec.proxyUri ? 1 : undefined,
+            missingSource: !origBuf,
+          });
+        }
+        if (restoredBin.length > 0) {
+          setMediaBin(restoredBin);
+          setStatusNote('Restored project draft & OPFS media cache.');
+        }
+      }
+
+      const wasm = await WasmCoreBridge.tryLoad();
+      if (cancelled) {
+        wasm?.destroy();
+        return;
+      }
+      if (wasm) {
+        wasmRef.current = wasm;
+        wasm.loadJson(JSON.stringify(sessionRef.current.snapshot()), false);
+        setTelemetry((t) => ({ ...t, wasmStatus: 'C++20 READY', wasmLoadMs: wasm.wasmLoadMs }));
+      } else {
+        setTelemetry((t) => ({ ...t, wasmStatus: 'TS FALLBACK' }));
+      }
+
+      if (canvasRef.current) {
+        try {
+          const comp = await createGpuCompositor(canvasRef.current);
+          if (cancelled) {
+            comp.destroy();
+            return;
+          }
+          compositorRef.current = comp;
+          setTelemetry((t) => ({ ...t, backend: comp.backend.toUpperCase() }));
+        } catch (err) {
+          setStatusNote(err instanceof Error ? err.message : String(err));
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      audioEng.destroy();
+      wasmRef.current?.destroy();
+      wasmRef.current = null;
+      for (const w of proxyWorkersRef.current.values()) w.terminate();
+      proxyWorkersRef.current.clear();
+      decoderPoolRef.current.disposeAll();
+      compositorRef.current?.destroy();
+      compositorRef.current = null;
+    };
+  }, []);
+
+  const renderFrameAt = useCallback(
+    async (targetPtsUs: number, masterClockPtsUs?: number) => {
+      const comp = compositorRef.current;
+      if (!comp) return;
+
+      const tDecodeStart = performance.now();
+      const snap = sessionRef.current.snapshot();
+      const evalState = evaluateTimelineAt(snap, targetPtsUs);
+      if (evalState.visualLayers.length === 0 && evalState.textLayers.length === 0) return;
+
+      const decodedPairs = await Promise.all(
+        evalState.visualLayers.map(async (layerEval) => {
+          // Prefer short-GOP 720p/540p proxy for fast interactive scrubbing when ready
+          const trackData =
+            proxyTracksRef.current.get(layerEval.clip.assetId) ??
+            assetTracksRef.current.get(layerEval.clip.assetId);
+          if (!trackData) return null;
+          const isProxy = proxyTracksRef.current.has(layerEval.clip.assetId);
+          const decKey = `${layerEval.trackId}:${layerEval.clip.assetId}:${isProxy ? 'proxy' : 'orig'}`;
+          const frame = await decoderPoolRef.current
+            .get(decKey)
+            .decodeAt(trackData, layerEval.sourcePtsUs);
+          return frame ? { frame, layerEval } : null;
+        }),
+      );
+
+      const seekLatencyMs = Number((performance.now() - tDecodeStart).toFixed(2));
+      const layers: LayerRenderInput[] = [];
+      let presentedPtsUs = targetPtsUs;
+
+      for (const pair of decodedPairs) {
+        if (!pair) continue;
+        if (pair.layerEval.kind === 'video') {
+          presentedPtsUs = pair.frame.timestamp;
+        }
+        layers.push({
+          frame: pair.frame,
+          lutIntensity: pair.layerEval.lutIntensity,
+          colorGrade: pair.layerEval.colorGrade,
+          hsl: pair.layerEval.hsl,
+          chromaKey: pair.layerEval.chromaKey,
+          mask: pair.layerEval.mask,
+          blendMode: pair.layerEval.blendMode,
+          glitchStrength: pair.layerEval.transitionType === 'glitch' ? 1.0 : 0.0,
+          scale: pair.layerEval.scale,
+          posX: pair.layerEval.posX,
+          posY: pair.layerEval.posY,
+          rotationDeg: pair.layerEval.rotationDeg,
+          opacity: pair.layerEval.opacity,
+        });
+      }
+
+      // Apply ducking audio gain keyframes during live playback
+      if (!audioMuted) {
+        audioEngineRef.current.setGain(evalState.audioVolume);
+      }
+
+      if (layers.length === 0 && evalState.textLayers.length === 0) return;
+      const gpuMs = comp.renderLayers(layers, evalState.textLayers);
+
+      const avSyncOffsetMs =
+        masterClockPtsUs !== undefined
+          ? Number((Math.abs(masterClockPtsUs - presentedPtsUs) / 1000).toFixed(2))
+          : 0;
+
+      const perfMem = (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory;
+      const heapMb = perfMem ? Math.round(perfMem.usedJSHeapSize / (1024 * 1024)) : null;
+
+      setTelemetry((prev) => ({
+        ...prev,
+        backend: comp.backend.toUpperCase(),
+        gpuFrameMs: Number(gpuMs.toFixed(2)),
+        seekLatencyMs,
+        avSyncOffsetMs,
+        heapMb,
+      }));
+    },
+    [audioMuted],
+  );
+
+  const scheduleScrub = useCallback(
+    (ptsUs: number) => {
+      const clamped = Math.max(0, Math.round(ptsUs));
+      playheadRef.current = clamped;
+      setPlayheadUs(clamped);
+      audioEngineRef.current.seek(clamped);
+      pendingScrubUsRef.current = clamped;
+      if (scrubBusyRef.current) return;
+
+      (async () => {
+        scrubBusyRef.current = true;
+        while (pendingScrubUsRef.current !== null) {
+          const next = pendingScrubUsRef.current;
+          pendingScrubUsRef.current = null;
+          await renderFrameAt(next);
+        }
+        scrubBusyRef.current = false;
+      })();
+    },
+    [renderFrameAt],
+  );
+
+  // Playback loop (supports Audio Master Clock at 1x and J/K/L shuttle rates)
+  useEffect(() => {
+    isPlayingRef.current = isPlaying;
+    shuttleRateRef.current = shuttleRate;
+    const audioEng = audioEngineRef.current;
+    const durationUs = getTimelineDurationUs(sessionRef.current.snapshot());
+
+    if (!isPlaying || durationUs <= 0) {
+      void audioEng.setPlaying(false, playheadRef.current);
+      return;
+    }
+
+    if (shuttleRate === 1) {
+      void audioEng.init().then(() => audioEng.setPlaying(true, playheadRef.current));
+    } else {
+      void audioEng.setPlaying(false, playheadRef.current);
+    }
+
+    let rafId = 0;
+    let lastTime = performance.now();
+    let frameCount = 0;
+    let fpsWindowStart = lastTime;
+
+    const tick = async (now: number) => {
+      if (!isPlayingRef.current) return;
+      const dtMs = now - lastTime;
+      lastTime = now;
+
+      let nextUs: number;
+      if (shuttleRateRef.current === 1) {
+        const masterPts = audioEng.getMasterPtsUs();
+        nextUs = masterPts > 0 ? masterPts % durationUs : playheadRef.current + Math.round(dtMs * 1000);
+      } else {
+        nextUs = playheadRef.current + Math.round(dtMs * 1000 * shuttleRateRef.current);
+      }
+
+      if (nextUs >= durationUs) nextUs = 0;
+      if (nextUs < 0) nextUs = Math.max(0, durationUs - 16667);
+
+      playheadRef.current = nextUs;
+      setPlayheadUs(nextUs);
+
+      if (!scrubBusyRef.current) {
+        scrubBusyRef.current = true;
+        await renderFrameAt(nextUs, shuttleRateRef.current === 1 ? nextUs : undefined);
+        scrubBusyRef.current = false;
+      }
+
+      frameCount++;
+      if (now - fpsWindowStart >= 500) {
+        const fps = Math.round((frameCount * 1000) / (now - fpsWindowStart));
+        setTelemetry((t) => ({ ...t, fps }));
+        frameCount = 0;
+        fpsWindowStart = now;
+      }
+
+      if (isPlayingRef.current) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(rafId);
+      void audioEng.setPlaying(false, playheadRef.current);
+    };
+  }, [isPlaying, shuttleRate, renderFrameAt]);
+
+  useEffect(() => {
+    audioEngineRef.current.setGain(audioMuted ? 0 : 1);
+  }, [audioMuted]);
+
+  const handleStepFrame = useCallback(
+    (deltaFrames: number) => {
+      setIsPlaying(false);
+      const fps = sessionRef.current.snapshot().canvas.fps || 60;
+      const stepUs = Math.round(1_000_000 / fps);
+      const dur = getTimelineDurationUs(sessionRef.current.snapshot());
+      const target = Math.max(0, Math.min(dur, playheadRef.current + deltaFrames * stepUs));
+      scheduleScrub(target);
+    },
+    [scheduleScrub],
+  );
+
+  const handleShuttle = useCallback((dir: -1 | 0 | 1) => {
+    if (dir === 0) {
+      setIsPlaying(false);
+      setShuttleRate(1);
+      return;
+    }
+    setShuttleRate((prev) => {
+      if (dir === -1) return prev < 0 ? Math.max(-4, prev * 2) : -1;
+      return prev > 1 ? Math.min(4, prev * 2) : isPlayingRef.current ? 2 : 1;
+    });
+    setIsPlaying(true);
+  }, []);
+
+  const handleSplitAtPlayhead = useCallback(() => {
+    const snap = sessionRef.current.snapshot();
+    const evalState = evaluateTimelineAt(snap, playheadRef.current);
+    const targetId =
+      selectedClipId ?? evalState.visualLayers[0]?.clip.id ?? snap.tracks[0]?.clips[0]?.id;
+    if (!targetId) return;
+
+    const res = sessionRef.current.splitClipAt(targetId, playheadRef.current);
+    if (res.ok) {
+      if (res.newClipId) setSelectedClipId(res.newClipId);
+      syncUiFromSession(true);
+      scheduleScrub(playheadRef.current);
+      setStatusNote(`Split ${targetId} at ${(playheadRef.current / 1_000_000).toFixed(2)}s`);
+    } else if (res.error) {
+      setStatusNote(res.error);
+    }
+  }, [selectedClipId, scheduleScrub, syncUiFromSession]);
+
+  const handleDuplicateSelected = useCallback(() => {
+    if (!selectedClipId) return;
+    const res = sessionRef.current.duplicateClip(selectedClipId);
+    if (res.ok) {
+      if (res.newClipId) setSelectedClipId(res.newClipId);
+      syncUiFromSession(true);
+      setStatusNote(`Duplicated clip ${selectedClipId}`);
+    }
+  }, [selectedClipId, syncUiFromSession]);
+
+  const handleDeleteSelected = useCallback(() => {
+    if (!selectedClipId) return;
+    const deletedId = selectedClipId;
+    if (sessionRef.current.deleteClip(deletedId, true)) {
+      const firstClip = sessionRef.current.snapshot().tracks[0]?.clips[0]?.id ?? null;
+      setSelectedClipId(firstClip);
+      syncUiFromSession(true);
+      scheduleScrub(Math.min(playheadRef.current, getTimelineDurationUs(sessionRef.current.snapshot())));
+      setStatusNote(`Ripple deleted ${deletedId}`);
+    }
+  }, [selectedClipId, scheduleScrub, syncUiFromSession]);
+
+  // NLE Keyboard Shortcuts: Space, J/K/L, Arrows, B/Ctrl+B, Delete, Ctrl+Z/Ctrl+Shift+Z
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        setShuttleRate(1);
+        setIsPlaying((p) => !p);
+      } else if (e.key === 'j' || e.key === 'J') {
+        e.preventDefault();
+        handleShuttle(-1);
+      } else if (e.key === 'k' || e.key === 'K') {
+        e.preventDefault();
+        handleShuttle(0);
+      } else if (e.key === 'l' || e.key === 'L') {
+        e.preventDefault();
+        handleShuttle(1);
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleStepFrame(-1);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleStepFrame(1);
+      } else if (e.key === 'b' || e.key === 'B') {
+        e.preventDefault();
+        handleSplitAtPlayhead();
+      } else if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault();
+        handleDeleteSelected();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        const ok = e.shiftKey ? sessionRef.current.redo() : sessionRef.current.undo();
+        if (ok) {
+          syncUiFromSession(true);
+          scheduleScrub(playheadRef.current);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleDeleteSelected, handleShuttle, handleSplitAtPlayhead, handleStepFrame, scheduleScrub, syncUiFromSession]);
+
+  const startBackgroundProxy = useCallback(
+    (assetId: string, sha256: string, demuxed: DemuxedMp4Track) => {
+      if (typeof Worker === 'undefined') return;
+      proxyWorkersRef.current.get(assetId)?.terminate();
+
+      const targetHeight = caps?.tier === 'LOW' ? 540 : 720;
+      const worker = new Worker(new URL('../workers/proxy.worker.ts', import.meta.url), {
+        type: 'module',
+      });
+      proxyWorkersRef.current.set(assetId, worker);
+
+      worker.onmessage = async (ev) => {
+        const msg = ev.data;
+        if (msg.type === 'progress') {
+          setMediaBin((prev) =>
+            prev.map((m) => (m.id === assetId ? { ...m, proxyProgress: msg.progress } : m)),
+          );
+        } else if (msg.type === 'done') {
+          try {
+            const { proxyUri } = await saveProxyToOpfs(sha256, targetHeight, msg.buffer);
+            const demuxedProxy = await demuxMp4(msg.buffer);
+            proxyTracksRef.current.set(assetId, demuxedProxy);
+
+            sessionRef.current.applyEdit((draft) => {
+              if (draft.assets[assetId]) {
+                draft.assets[assetId].proxyUri = proxyUri;
+              }
+            });
+            setMediaBin((prev) =>
+              prev.map((m) =>
+                m.id === assetId
+                  ? {
+                      ...m,
+                      proxyProgress: 1,
+                      spec: { ...m.spec, proxyUri },
+                    }
+                  : m,
+              ),
+            );
+            syncUiFromSession(true);
+            setStatusNote(`Background ${targetHeight}p short-GOP proxy ready for ${assetId}.`);
+          } catch {
+            // Keep original playback if proxy save fails
+          } finally {
+            worker.terminate();
+            proxyWorkersRef.current.delete(assetId);
+          }
+        } else if (msg.type === 'error') {
+          worker.terminate();
+          proxyWorkersRef.current.delete(assetId);
+        }
+      };
+
+      worker.postMessage({
+        type: 'transcode',
+        assetId,
+        targetHeight,
+        playheadUs: playheadRef.current,
+        videoConfig: demuxed.videoConfig,
+        sourceWidth: demuxed.width,
+        sourceHeight: demuxed.height,
+        samples: demuxed.samples,
+      });
+    },
+    [caps?.tier, syncUiFromSession],
+  );
+
+  const importMp4AsAsset = useCallback(
+    async (
+      blob: Blob,
+      name: string,
+      opts?: { appendKind?: 'video' | 'overlay'; customAssetId?: string },
+    ): Promise<string> => {
+      const stored = await importMediaToOpfs(blob, name);
+      const buf = await stored.readArrayBuffer();
+      const demuxed = await demuxMp4(buf);
+      const assetId = opts?.customAssetId ?? `asset_${Date.now() % 100000}`;
+      assetTracksRef.current.set(assetId, demuxed);
+
+      const spec = {
+        type: 'video' as const,
+        sourceUri: stored.uri,
+        sha256: stored.sha256,
+        durationUs: demuxed.durationUs,
+        width: demuxed.width,
+        height: demuxed.height,
+        rotationDeg: 0,
+        isVfr: demuxed.isVfr,
+        colorTransfer: 'rec709',
+      };
+
+      setMediaBin((prev) => [
+        ...prev.filter((item) => item.id !== assetId),
+        {
+          id: assetId,
+          name,
+          spec,
+          storedInOpfs: stored.storedInOpfs,
+          proxyProgress: 0,
+          missingSource: false,
+        },
+      ]);
+
+      if (!audioPcmRef.current) {
+        const pcm = (await decodeAudioTo48kStereo(buf)) ?? generateSynthetic48kAudio(demuxed.durationUs);
+        audioPcmRef.current = pcm;
+        await audioEngineRef.current.init();
+        audioEngineRef.current.loadPcm(pcm);
+        setWaveformPeaks(computeWaveformPeaks(pcm));
+      }
+
+      if (opts?.appendKind) {
+        let createdClipId = '';
+        sessionRef.current.applyEdit((draft) => {
+          draft.assets[assetId] = spec;
+          const targetTrack = draft.tracks.find((t) => t.kind === opts.appendKind)!;
+          const startUs = targetTrack.clips.reduce(
+            (mx, c) => Math.max(mx, c.startUs + c.durationUs),
+            0,
+          );
+          createdClipId = `${opts.appendKind === 'overlay' ? 'pip' : 'clip'}_${targetTrack.clips.length + 1}`;
+          targetTrack.clips.push({
+            id: createdClipId,
+            assetId,
+            startUs,
+            durationUs: demuxed.durationUs,
+            sourceInUs: 0,
+            sourceOutUs: demuxed.durationUs,
+            speed: 1,
+            effects:
+              opts.appendKind === 'video'
+                ? [{ type: 'lut', id: 'warm_cinema_01', intensity: 0.35 }]
+                : [],
+            keyframes:
+              opts.appendKind === 'overlay'
+                ? {
+                    scale: [{ timeUs: 0, value: 0.34 }],
+                    posX: [{ timeUs: 0, value: 0.56 }],
+                    posY: [{ timeUs: 0, value: -0.52 }],
+                  }
+                : {},
+          });
+        });
+        if (createdClipId) setSelectedClipId(createdClipId);
+      }
+
+      // Kick off background short-GOP proxy generation without blocking timeline entry
+      startBackgroundProxy(assetId, stored.sha256, demuxed);
+      return assetId;
+    },
+    [startBackgroundProxy],
+  );
+
+  const handleGenerateMultiTrackBundle = async () => {
+    const t0 = performance.now();
+    setIsPlaying(false);
+    setBusyMessage('Encoding Multi-Track Demo Bundle (Base + PIP + 48kHz Audio)...');
+    try {
+      const [mainBlob, pipBlob] = await Promise.all([
+        generateSyntheticTestMp4(),
+        generateSyntheticPipMp4(),
+      ]);
+      const pcm = generateSynthetic48kAudio(3_000_000);
+      audioPcmRef.current = pcm;
+      await audioEngineRef.current.init();
+      audioEngineRef.current.loadPcm(pcm);
+      setWaveformPeaks(computeWaveformPeaks(pcm));
+
+      // Reset to clean demo timeline
+      sessionRef.current.replaceTimeline({
+        ...sessionRef.current.snapshot(),
+        tracks: [
+          { id: 'trk_main', kind: 'video', isMagnetic: true, clips: [] },
+          { id: 'trk_pip1', kind: 'overlay', isMagnetic: false, clips: [] },
+          { id: 'trk_adj1', kind: 'adjustment', isMagnetic: false, clips: [] },
+          { id: 'trk_txt1', kind: 'text', isMagnetic: false, clips: [] },
+          { id: 'trk_aud1', kind: 'audio', isMagnetic: false, clips: [] },
+        ],
+        beatMarkersUs: [],
+      });
+
+      await importMp4AsAsset(mainBlob, 'editgo_base_720p60.mp4', {
+        appendKind: 'video',
+        customAssetId: 'asset_01',
+      });
+      await importMp4AsAsset(pipBlob, 'editgo_pip_360p60.mp4', {
+        appendKind: 'overlay',
+        customAssetId: 'asset_pip1',
+      });
+
+      sessionRef.current.applyEdit((draft) => {
+        draft.assets['asset_aud1'] = {
+          type: 'audio',
+          sourceUri: 'audio/master_48k.pcm',
+          sha256: draft.assets['asset_01']?.sha256 ?? 'demo',
+          durationUs: pcm.durationUs,
+          width: 0,
+          height: 0,
+          rotationDeg: 0,
+          isVfr: false,
+          colorTransfer: 'none',
+        };
+        const audTrack = draft.tracks.find((t) => t.kind === 'audio')!;
+        audTrack.clips = [
+          {
+            id: 'aud_01',
+            assetId: 'asset_aud1',
+            startUs: 0,
+            durationUs: pcm.durationUs,
+            sourceInUs: 0,
+            sourceOutUs: pcm.durationUs,
+            speed: 1,
+            effects: [],
+            keyframes: {},
+          },
+        ];
+      });
+
+      setSelectedClipId('clip_1');
+      syncUiFromSession(true);
+      const entryMs = Number((performance.now() - t0).toFixed(1));
+      setTelemetry((prev) => ({ ...prev, entryMs }));
+      setStatusNote('Loaded Multi-Track Demo (Base + PIP + 48kHz Audio) into OPFS.');
+      scheduleScrub(0);
+    } catch (err) {
+      setStatusNote(`Demo failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const handleImportFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const t0 = performance.now();
+    setBusyMessage(`Importing ${files.length} MP4 file(s)...`);
+    try {
+      for (let i = 0; i < files.length; i++) {
+        await importMp4AsAsset(files[i], files[i].name, { appendKind: 'video' });
+      }
+      syncUiFromSession(true);
+      const entryMs = Number((performance.now() - t0).toFixed(1));
+      setTelemetry((prev) => ({ ...prev, entryMs }));
+      setStatusNote(`Imported ${files.length} clip(s) into Media Bin & Timeline.`);
+      scheduleScrub(playheadRef.current);
+    } catch (err) {
+      setStatusNote(`Import error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const handleRelinkFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    let relinkedCount = 0;
+    const currentAssets = sessionRef.current.snapshot().assets;
+
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      const buf = await file.arrayBuffer();
+      const hash = await computeSha256Hex(buf);
+      const matchedEntry = Object.entries(currentAssets).find(
+        ([, spec]) => spec.type === 'video' && spec.sha256 === hash,
+      );
+      if (matchedEntry) {
+        const [assetId] = matchedEntry;
+        const stored = await importMediaToOpfs(file, file.name);
+        const demuxed = await demuxMp4(buf);
+        assetTracksRef.current.set(assetId, demuxed);
+        sessionRef.current.applyEdit((draft) => {
+          if (draft.assets[assetId]) {
+            draft.assets[assetId].sourceUri = stored.uri;
+          }
+        });
+        setMediaBin((prev) =>
+          prev.map((m) =>
+            m.id === assetId
+              ? { ...m, name: file.name, storedInOpfs: stored.storedInOpfs, missingSource: false }
+              : m,
+          ),
+        );
+        relinkedCount++;
+      }
+    }
+
+    if (relinkedCount > 0) {
+      syncUiFromSession(true);
+      scheduleScrub(playheadRef.current);
+      setStatusNote(`Relinked ${relinkedCount} original source file(s) by SHA-256.`);
+    } else {
+      setStatusNote('No timeline asset matched the dropped file SHA-256.');
+    }
+  };
+
+  const handleAppendFromBin = (assetId: string, kind: 'video' | 'overlay') => {
+    const assetItem = mediaBin.find((a) => a.id === assetId);
+    if (!assetItem) return;
+    let newId = '';
+    sessionRef.current.applyEdit((draft) => {
+      draft.assets[assetId] = assetItem.spec;
+      const tr = draft.tracks.find((t) => t.kind === kind)!;
+      const startUs = tr.clips.reduce((mx, c) => Math.max(mx, c.startUs + c.durationUs), 0);
+      newId = `${kind === 'overlay' ? 'pip' : 'clip'}_${Date.now() % 10000}`;
+      tr.clips.push({
+        id: newId,
+        assetId,
+        startUs,
+        durationUs: assetItem.spec.durationUs,
+        sourceInUs: 0,
+        sourceOutUs: assetItem.spec.durationUs,
+        speed: 1,
+        effects: [],
+        keyframes:
+          kind === 'overlay'
+            ? {
+                scale: [{ timeUs: 0, value: 0.34 }],
+                posX: [{ timeUs: 0, value: 0.56 }],
+                posY: [{ timeUs: 0, value: -0.52 }],
+              }
+            : {},
+      });
+    });
+    if (newId) setSelectedClipId(newId);
+    syncUiFromSession(true);
+    scheduleScrub(playheadRef.current);
+  };
+
+  const handleTrimStart = (clipId: string, edge: 'left' | 'right', startX: number) => {
+    sessionRef.current.beginGesture();
+    const initialFound = findClipInTimeline(sessionRef.current.snapshot(), clipId);
+    if (!initialFound) return;
+    const orig = structuredClone(initialFound.clip);
+    const assetDur =
+      sessionRef.current.snapshot().assets[orig.assetId]?.durationUs ?? orig.sourceOutUs;
+    const usPerPx = 1_000_000 / 140;
+
+    const onMove = (ev: MouseEvent) => {
+      const deltaUs = Math.round((ev.clientX - startX) * usPerPx);
+      sessionRef.current.updateGesturePreview((draft) => {
+        const found = findClipInTimeline(draft, clipId);
+        if (!found) return;
+        const c = found.clip;
+        const minDurUs = 200_000;
+        if (edge === 'right') {
+          const maxExtend = assetDur - orig.sourceInUs;
+          const nextDur = Math.max(minDurUs, Math.min(maxExtend, orig.durationUs + deltaUs));
+          c.durationUs = nextDur;
+          c.sourceOutUs = orig.sourceInUs + Math.round(nextDur * (c.speed || 1));
+        } else {
+          const maxShiftRight = orig.durationUs - minDurUs;
+          const clampedDelta = Math.max(-orig.sourceInUs, Math.min(maxShiftRight, deltaUs));
+          c.sourceInUs = orig.sourceInUs + clampedDelta;
+          c.durationUs = orig.durationUs - clampedDelta;
+          if (!found.track.isMagnetic) {
+            c.startUs = Math.max(0, orig.startUs + clampedDelta);
+          }
+        }
+        repackMagneticTrack(found.track);
+      });
+      setTimeline(sessionRef.current.snapshot());
+      scheduleScrub(playheadRef.current);
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      sessionRef.current.commitGesture();
+      syncUiFromSession(true);
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const handleAspectChange = (preset: AspectPreset) => {
+    setAspectPreset(preset);
+    const dims = ASPECT_DIMENSIONS[preset];
+    sessionRef.current.applyEdit((draft) => {
+      draft.canvas.width = dims.width;
+      draft.canvas.height = dims.height;
+    });
+    syncUiFromSession(true);
+    scheduleScrub(playheadRef.current);
+  };
+
+  const handleAddAdjustmentLut = () => {
+    const res = sessionRef.current.executeDslBatch({
+      transactionId: `tx_${Date.now()}`,
+      summary: 'Add Warm Cinema Adjustment Layer (0.85)',
+      commands: [
+        {
+          op: 'add_adjustment_layer',
+          startUs: 0,
+          durationUs: 'timeline_end',
+          lutId: 'warm_cinema_01',
+          intensity: 0.85,
+        },
+      ],
+    });
+    if (res.ok) {
+      let wasmTag = '';
+      if (wasmRef.current) {
+        const w = wasmRef.current.applyDslJson(
+          JSON.stringify({
+            transactionId: `tx_${Date.now()}`,
+            summary: 'Add Warm Cinema Adjustment Layer',
+            commands: [
+              {
+                op: 'add_adjustment_layer',
+                startUs: 0,
+                durationUs: 'timeline_end',
+                lutId: 'warm_cinema_01',
+                intensity: 0.85,
+              },
+            ],
+          }),
+        );
+        if (w.ok) wasmTag = ` [C++ WASM rev=${wasmRef.current.getRevision()}]`;
+      }
+      syncUiFromSession(false);
+      scheduleScrub(playheadRef.current);
+      setStatusNote(`Added Warm Cinema LUT adjustment layer.${wasmTag}`);
+    }
+  };
+
+  const handleAddTextClip = () => {
+    let createdId = '';
+    const dur = Math.max(2_000_000, Math.min(2_500_000, getTimelineDurationUs(sessionRef.current.snapshot()) || 2_000_000));
+    sessionRef.current.applyEdit((draft) => {
+      let txtTrack = draft.tracks.find((t) => t.kind === 'text');
+      if (!txtTrack) {
+        txtTrack = { id: 'trk_txt1', kind: 'text', isMagnetic: false, clips: [] };
+        draft.tracks.push(txtTrack);
+      }
+      createdId = `txt_${txtTrack.clips.length + 1}`;
+      txtTrack.clips.push({
+        id: createdId,
+        assetId: '',
+        startUs: playheadRef.current,
+        durationUs: dur,
+        sourceInUs: 0,
+        sourceOutUs: dur,
+        speed: 1,
+        effects: [],
+        textStyle: {
+          text: 'EditGo Pro Studio ✨',
+          fontSize: 54,
+          color: '#fbbf24',
+          strokeColor: '#000000',
+          pillBg: 'rgba(15, 23, 42, 0.85)',
+        },
+        keyframes: {
+          posY: [{ timeUs: 0, value: -0.68 }],
+        },
+      });
+    });
+    if (createdId) setSelectedClipId(createdId);
+    syncUiFromSession(true);
+    scheduleScrub(playheadRef.current);
+    setStatusNote(`Added text caption ${createdId} at ${(playheadRef.current / 1_000_000).toFixed(2)}s.`);
+  };
+
+  const handleUploadCubeLut = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      const txt = await file.text();
+      const parsed = parseCubeLut(txt, file.name);
+      const atlas = lutTo2DAtlasRgba8(parsed);
+      customLutRef.current = atlas;
+      compositorRef.current?.setCustomLut(atlas);
+      setCustomLutName(parsed.title);
+      scheduleScrub(playheadRef.current);
+      setStatusNote(`Loaded .cube 3D LUT (${parsed.size}³): ${parsed.title}`);
+    } catch (err) {
+      setStatusNote(`LUT error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleDetectBeats = () => {
+    const pcm = audioPcmRef.current;
+    if (!pcm) {
+      setStatusNote('Load a clip with audio first to detect beat markers.');
+      return;
+    }
+    const beats = detectAudioBeatsUs(pcm, 350);
+    sessionRef.current.applyEdit((draft) => {
+      draft.beatMarkersUs = beats;
+    });
+    syncUiFromSession(false);
+    setStatusNote(`Edge Audio AI detected ${beats.length} beat snap markers.`);
+  };
+
+  const handleTrimSilenceVad = () => {
+    const pcm = audioPcmRef.current;
+    const mainTrack = sessionRef.current.snapshot().tracks.find((t) => t.kind === 'video');
+    if (!pcm || !mainTrack || mainTrack.clips.length === 0) {
+      setStatusNote('Load video + audio first to run VAD silence removal.');
+      return;
+    }
+    const analysis = detectSilenceSegments(pcm, -38, 350);
+    if (analysis.removedPauseCount === 0) {
+      setStatusNote('VAD scan complete: no silent pauses > 350ms below -38 dB found.');
+      return;
+    }
+    const firstClip = mainTrack.clips[0];
+    sessionRef.current.applyEdit((draft) => {
+      const tr = draft.tracks.find((t) => t.kind === 'video');
+      if (!tr) return;
+      let cursorUs = 0;
+      tr.clips = analysis.keptSegmentsUs.map((seg, i) => {
+        const segDur = seg.endUs - seg.startUs;
+        const c = {
+          ...structuredClone(firstClip),
+          id: `${firstClip.id}_vad${i + 1}`,
+          startUs: cursorUs,
+          durationUs: segDur,
+          sourceInUs: seg.startUs,
+          sourceOutUs: seg.endUs,
+        };
+        cursorUs += segDur;
+        return c;
+      });
+    });
+    syncUiFromSession(true);
+    scheduleScrub(0);
+    setStatusNote(
+      `VAD trimmed ${analysis.removedPauseCount} pause(s) (${(analysis.removedTotalUs / 1_000_000).toFixed(2)}s removed) in 1 Undo transaction.`,
+    );
+  };
+
+  const handleAutoDuckAudio = () => {
+    const pcm = audioPcmRef.current;
+    if (!pcm) {
+      setStatusNote('Load audio first to run Auto Audio Ducking.');
+      return;
+    }
+    const kfs = generateAudioDuckingKeyframes(pcm, 0.28, 180_000);
+    sessionRef.current.applyEdit((draft) => {
+      const aud = draft.tracks.find((t) => t.kind === 'audio');
+      if (aud && aud.clips[0]) {
+        aud.clips[0].keyframes.volume = kfs.map((k) => ({
+          timeUs: k.timeUs,
+          value: k.value,
+          easing: { type: 'ease_in_out' },
+        }));
+      }
+    });
+    syncUiFromSession(false);
+    setStatusNote(`Auto Audio Ducking applied (${kfs.length} volume keyframes @ 48kHz).`);
+  };
+
+  const handleAutoCaptions = () => {
+    const pcm = audioPcmRef.current;
+    if (!pcm) {
+      setStatusNote('Load audio first to generate Auto-Captions.');
+      return;
+    }
+    const segs = generateTimedCaptionsFromAudio(pcm);
+    sessionRef.current.applyEdit((draft) => {
+      let txtTrack = draft.tracks.find((t) => t.kind === 'text');
+      if (!txtTrack) {
+        txtTrack = { id: 'trk_txt1', kind: 'text', isMagnetic: false, clips: [] };
+        draft.tracks.push(txtTrack);
+      }
+      txtTrack.clips = segs.map((s, i) => ({
+        id: `cap_${i + 1}`,
+        assetId: '',
+        startUs: s.startUs,
+        durationUs: s.durationUs,
+        sourceInUs: 0,
+        sourceOutUs: s.durationUs,
+        speed: 1,
+        effects: [],
+        textStyle: {
+          text: s.text,
+          fontSize: 52,
+          color: '#fde047',
+          strokeColor: '#000000',
+          pillBg: 'rgba(15, 23, 42, 0.85)',
+        },
+        keyframes: { posY: [{ timeUs: 0, value: -0.68 }] },
+      }));
+    });
+    if (segs.length > 0) setSelectedClipId('cap_1');
+    syncUiFromSession(true);
+    scheduleScrub(playheadRef.current);
+    setStatusNote(`Generated ${segs.length} timed karaoke captions on trk_txt1.`);
+  };
+
+  const handleAddTransition = (type: TransitionKind) => {
+    const snap = sessionRef.current.snapshot();
+    const mainTrack = snap.tracks.find((t) => t.kind === 'video');
+    if (!mainTrack || mainTrack.clips.length < 2) {
+      setStatusNote('Split or add at least 2 clips on trk_main to insert a transition.');
+      return;
+    }
+    const cA = mainTrack.clips[0];
+    const cB = mainTrack.clips[1];
+    sessionRef.current.applyEdit((draft) => {
+      const tr = draft.tracks.find((t) => t.kind === 'video');
+      if (!tr) return;
+      tr.transitions = [
+        {
+          id: `trn_${Date.now() % 10000}`,
+          betweenClipIds: [cA.id, cB.id],
+          type,
+          durationUs: 450_000,
+        },
+      ];
+    });
+    syncUiFromSession(true);
+    scheduleScrub(cA.startUs + cA.durationUs);
+    setStatusNote(`Added ${type} transition (450ms) between ${cA.id} & ${cB.id}.`);
+  };
+
+  const handleCopilotSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const prompt = copilotPrompt.trim().toLowerCase();
+    if (!prompt) return;
+
+    const targetId = selectedClipId ?? timeline.tracks[0]?.clips[0]?.id;
+    const commands: Array<Record<string, unknown>> = [];
+    if (prompt.includes('warm') || prompt.includes('lut') || prompt.includes('cinema')) {
+      commands.push({
+        op: 'add_adjustment_layer',
+        startUs: 0,
+        durationUs: 'timeline_end',
+        lutId: 'warm_cinema_01',
+        intensity: 0.85,
+      });
+    }
+    if (prompt.includes('speed') && targetId) {
+      const m = prompt.match(/([0-9]+(?:\.[0-9]+)?)x?/);
+      const speed = m ? Math.max(0.25, Math.min(4, parseFloat(m[1]))) : 1.5;
+      commands.push({ op: 'set_clip_speed', clipId: targetId, speed });
+    }
+    if (prompt.includes('split') && targetId) {
+      commands.push({ op: 'split_clip', clipId: targetId, splitAtUs: playheadRef.current });
+    }
+
+    if (commands.length === 0) {
+      setStatusNote('Try prompts like: "warm cinema", "speed 1.5x", or "split".');
+      return;
+    }
+
+    const batch = {
+      transactionId: `tx_${Date.now()}`,
+      summary: `AI Copilot: ${copilotPrompt}`,
+      commands,
+    };
+    const res = sessionRef.current.executeDslBatch(batch);
+    if (res.ok) {
+      if (wasmRef.current) {
+        wasmRef.current.applyDslJson(JSON.stringify(batch));
+      }
+      syncUiFromSession(false);
+      scheduleScrub(playheadRef.current);
+      setCopilotPrompt('');
+      setStatusNote(`AI Copilot applied ${commands.length} DSL command(s) atomically.`);
+    } else {
+      setStatusNote(`AI Copilot error: ${res.error}`);
+    }
+  };
+
+  const handleRunBenchmark = async () => {
+    const firstClip = timeline.tracks[0]?.clips[0];
+    const mainTrack = firstClip ? assetTracksRef.current.get(firstClip.assetId) : null;
+    const comp = compositorRef.current;
+    if (!firstClip || !mainTrack || !comp) return;
+    setIsPlaying(false);
+    setBusyMessage('Running 20-point Phase 0/1 Scrub & GPU Benchmark...');
+    try {
+      const durationUs = getTimelineDurationUs(sessionRef.current.snapshot());
+      const keySeekTimes: number[] = [];
+      const exactSeekTimes: number[] = [];
+      const gpuTimes: number[] = [];
+
+      for (let i = 0; i < 20; i++) {
+        const ptsUs = Math.round(((i * 0.6180339887) % 1) * Math.max(1, firstClip.durationUs - 50_000));
+        const t0 = performance.now();
+        const f = await decoderPoolRef.current.get('bench:main').decodeAt(mainTrack, ptsUs, true);
+        keySeekTimes.push(performance.now() - t0);
+        f?.close();
+      }
+
+      for (let i = 0; i < 20; i++) {
+        const ptsUs = Math.round(((i * 0.6180339887) % 1) * Math.max(1, durationUs - 50_000));
+        const t0 = performance.now();
+        const evalState = evaluateTimelineAt(sessionRef.current.snapshot(), ptsUs);
+        const decoded = await Promise.all(
+          evalState.visualLayers.map(async (layerEval) => {
+            const trData = assetTracksRef.current.get(layerEval.clip.assetId);
+            if (!trData) return null;
+            const frame = await decoderPoolRef.current
+              .get(`${layerEval.trackId}:${layerEval.clip.assetId}`)
+              .decodeAt(trData, layerEval.sourcePtsUs);
+            return frame ? { frame, layerEval } : null;
+          }),
+        );
+        exactSeekTimes.push(performance.now() - t0);
+        const layers: LayerRenderInput[] = decoded
+          .filter((x): x is NonNullable<typeof x> => Boolean(x))
+          .map(({ frame, layerEval }) => ({
+            frame,
+            lutIntensity: layerEval.lutIntensity,
+            scale: layerEval.scale,
+            posX: layerEval.posX,
+            posY: layerEval.posY,
+            opacity: layerEval.opacity,
+          }));
+        if (layers.length > 0) gpuTimes.push(comp.renderLayers(layers));
+      }
+
+      const keyframeSeekMs = Number((keySeekTimes.reduce((a, b) => a + b, 0) / keySeekTimes.length).toFixed(2));
+      const avgSeekMs = Number((exactSeekTimes.reduce((a, b) => a + b, 0) / exactSeekTimes.length).toFixed(2));
+      const maxSeekMs = Number(Math.max(...exactSeekTimes).toFixed(2));
+      const avgGpuMs = Number((gpuTimes.reduce((a, b) => a + b, 0) / Math.max(1, gpuTimes.length)).toFixed(2));
+      const passed = keyframeSeekMs < 16.0 && avgGpuMs < 8.0;
+
+      setBenchmark({ keyframeSeekMs, avgSeekMs, maxSeekMs, avgGpuMs, passed });
+      setStatusNote(
+        `Benchmark ${passed ? 'PASS' : 'MEASURED'}: Keyframe ${keyframeSeekMs}ms, Exact ${avgSeekMs}ms, GPU ${avgGpuMs}ms`,
+      );
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const handleExportWorker = () => {
+    const snap = sessionRef.current.snapshot();
+    if (getTimelineDurationUs(snap) <= 0) return;
+    if (exportUrl) {
+      URL.revokeObjectURL(exportUrl);
+      setExportUrl(null);
+    }
+    setExportProgress(0);
+    setStatusNote(
+      `Exporting ${snap.canvas.width}x${snap.canvas.height} @ ${snap.canvas.fps}fps MP4 in Worker...`,
+    );
+
+    const assetsPayload: Record<
+      string,
+      { videoConfig: VideoDecoderConfig; samples: DemuxedMp4Track['samples'] }
+    > = {};
+    for (const [id, track] of assetTracksRef.current.entries()) {
+      assetsPayload[id] = { videoConfig: track.videoConfig, samples: track.samples };
+    }
+
+    const worker = new Worker(new URL('../workers/export.worker.ts', import.meta.url), {
+      type: 'module',
+    });
+
+    worker.onmessage = (ev) => {
+      const msg = ev.data;
+      if (msg.type === 'progress') {
+        setExportProgress(msg.progress);
+      } else if (msg.type === 'done') {
+        const blob = new Blob([msg.buffer], { type: 'video/mp4' });
+        setExportUrl(URL.createObjectURL(blob));
+        setExportProgress(null);
+        setStatusNote(
+          `Export complete (${(blob.size / (1024 * 1024)).toFixed(2)} MB, ${String(msg.backend).toUpperCase()}, audio: ${msg.audioCodec})`,
+        );
+        worker.terminate();
+      } else if (msg.type === 'error') {
+        setExportProgress(null);
+        setStatusNote(`Worker export error: ${msg.message}`);
+        worker.terminate();
+      }
+    };
+
+    const pcm = audioPcmRef.current;
+    worker.postMessage({
+      type: 'export',
+      timeline: snap,
+      assets: assetsPayload,
+      audioPcm: pcm ? { left: pcm.left, right: pcm.right, sampleRate: 48000 } : null,
+      customLut: customLutRef.current,
+      exportWidth: snap.canvas.width,
+      exportHeight: snap.canvas.height,
+      exportFps: snap.canvas.fps,
+    });
+  };
+
+  const selectedFound = selectedClipId ? findClipInTimeline(timeline, selectedClipId) : null;
+  const durationUs = getTimelineDurationUs(timeline);
+  const hasDecodeReadyClips =
+    durationUs > 0 &&
+    timeline.tracks.some((t) =>
+      t.clips.some(
+        (c) => assetTracksRef.current.has(c.assetId) || proxyTracksRef.current.has(c.assetId),
+      ),
+    );
+
+  return (
+    <div
+      className="studio-shell"
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => {
+        e.preventDefault();
+        void handleImportFiles(e.dataTransfer.files);
+      }}
+    >
+      <header className="topbar">
+        <div className="brand">
+          <span className="brand-badge">PHASE 1 STUDIO</span>
+          <strong>EditGo NLE</strong>
+          <span style={{ color: 'var(--muted)', fontSize: 12 }}>Rev #{timeline.revision}</span>
+        </div>
+
+        <form className="copilot-form" onSubmit={handleCopilotSubmit}>
+          <input
+            className="copilot-input"
+            placeholder='AI Copilot: "warm cinema", "speed 1.5x", "split"'
+            value={copilotPrompt}
+            onChange={(e) => setCopilotPrompt(e.target.value)}
+          />
+          <button type="submit" className="warm" disabled={!hasDecodeReadyClips}>
+            Run AI DSL
+          </button>
+        </form>
+
+        <div className="actions">
+          <select
+            aria-label="Canvas Aspect Ratio"
+            value={aspectPreset}
+            onChange={(e) => handleAspectChange(e.target.value as AspectPreset)}
+          >
+            <option value="16:9">16:9 (1920×1080)</option>
+            <option value="9:16">9:16 (1080×1920)</option>
+            <option value="1:1">1:1 (1080×1080)</option>
+            <option value="4:3">4:3 (1440×1080)</option>
+          </select>
+
+          <button
+            onClick={() => {
+              if (sessionRef.current.undo()) {
+                syncUiFromSession(true);
+                scheduleScrub(playheadRef.current);
+              }
+            }}
+            disabled={sessionRef.current.undoCount() === 0}
+            title="Undo (Ctrl+Z)"
+          >
+            Undo ({sessionRef.current.undoCount()})
+          </button>
+
+          <button
+            onClick={() => {
+              if (sessionRef.current.redo()) {
+                syncUiFromSession(true);
+                scheduleScrub(playheadRef.current);
+              }
+            }}
+            disabled={sessionRef.current.redoCount() === 0}
+            title="Redo (Ctrl+Shift+Z)"
+          >
+            Redo ({sessionRef.current.redoCount()})
+          </button>
+
+          <button onClick={handleRunBenchmark} disabled={!hasDecodeReadyClips || Boolean(busyMessage)}>
+            Benchmark
+          </button>
+
+          <button
+            className="primary"
+            onClick={handleExportWorker}
+            disabled={!hasDecodeReadyClips || exportProgress !== null}
+          >
+            {exportProgress !== null
+              ? `Exporting ${Math.round(exportProgress * 100)}%`
+              : 'Export MP4'}
+          </button>
+        </div>
+      </header>
+
+      <div className="nle-workspace">
+        <MediaBin
+          assets={mediaBin}
+          busyMessage={busyMessage}
+          webcodecsOk={Boolean(caps?.webcodecs)}
+          onGenerateBundle={handleGenerateMultiTrackBundle}
+          onImportFiles={(files) => void handleImportFiles(files)}
+          onRelinkFiles={(files) => void handleRelinkFiles(files)}
+          onAppendToTrack={handleAppendFromBin}
+        />
+
+        <PreviewMonitor
+          canvasRef={canvasRef}
+          canvasWidth={timeline.canvas.width}
+          canvasHeight={timeline.canvas.height}
+          hasClips={hasDecodeReadyClips}
+          busyMessage={busyMessage}
+          safeZoneOn={safeZoneOn}
+          isPlaying={isPlaying}
+          shuttleRate={shuttleRate}
+          playheadUs={playheadUs}
+          durationUs={durationUs}
+          telemetry={telemetry}
+          caps={caps}
+          onTogglePlay={() => {
+            setShuttleRate(1);
+            setIsPlaying((p) => !p);
+          }}
+          onStepFrame={handleStepFrame}
+          onShuttle={handleShuttle}
+          onToggleSafeZone={() => setSafeZoneOn((s) => !s)}
+        />
+
+        <InspectorPanel
+          selectedClip={selectedFound?.clip ?? null}
+          selectedTrackKind={selectedFound?.track.kind ?? null}
+          playheadUs={playheadUs}
+          timeline={timeline}
+          statusNote={statusNote}
+          busyMessage={busyMessage}
+          exportUrl={exportUrl}
+          benchmark={benchmark}
+          audioMuted={audioMuted}
+          customLutName={customLutName}
+          easingKind={easingKind}
+          onChangeEasingKind={setEasingKind}
+          onToggleAudioMute={() => setAudioMuted((m) => !m)}
+          onTransformChange={(prop, val) => {
+            if (!selectedFound) return;
+            sessionRef.current.beginGesture();
+            sessionRef.current.updateGesturePreview((draft) => {
+              const found = findClipInTimeline(draft, selectedFound.clip.id);
+              if (found) {
+                const localUs = Math.max(0, playheadRef.current - found.clip.startUs);
+                setClipScalarProp(found.clip, prop, val, localUs, easingKind);
+              }
+            });
+            setTimeline(sessionRef.current.snapshot());
+            scheduleScrub(playheadRef.current);
+          }}
+          onTransformCommit={() => {
+            sessionRef.current.commitGesture();
+            syncUiFromSession(true);
+          }}
+          onToggleKeyframe={(prop, currentVal) => {
+            if (!selectedFound) return;
+            sessionRef.current.applyEdit((draft) => {
+              const found = findClipInTimeline(draft, selectedFound.clip.id);
+              if (found) {
+                const localUs = Math.max(0, playheadRef.current - found.clip.startUs);
+                toggleClipKeyframeAt(found.clip, prop, localUs, currentVal, easingKind);
+              }
+            });
+            syncUiFromSession(true);
+            scheduleScrub(playheadRef.current);
+          }}
+          onResetTransform={() => {
+            if (!selectedFound) return;
+            const isPip = selectedFound.track.kind === 'overlay';
+            sessionRef.current.applyEdit((draft) => {
+              const found = findClipInTimeline(draft, selectedFound.clip.id);
+              if (!found) return;
+              found.clip.keyframes = {};
+              setClipScalarProp(found.clip, 'scale', isPip ? 0.34 : 1.0);
+              setClipScalarProp(found.clip, 'posX', isPip ? 0.56 : 0.0);
+              setClipScalarProp(found.clip, 'posY', isPip ? -0.52 : 0.0);
+              setClipScalarProp(found.clip, 'rotation', 0.0);
+              setClipScalarProp(found.clip, 'opacity', 1.0);
+            });
+            syncUiFromSession(true);
+            scheduleScrub(playheadRef.current);
+          }}
+          onColorChange={(patch) => {
+            if (!selectedFound) return;
+            sessionRef.current.beginGesture();
+            sessionRef.current.updateGesturePreview((draft) => {
+              const found = findClipInTimeline(draft, selectedFound.clip.id);
+              if (found) {
+                found.clip.colorGrade = {
+                  ...(found.clip.colorGrade ?? DEFAULT_COLOR_GRADE),
+                  ...patch,
+                };
+              }
+            });
+            setTimeline(sessionRef.current.snapshot());
+            scheduleScrub(playheadRef.current);
+          }}
+          onColorCommit={() => {
+            sessionRef.current.commitGesture();
+            syncUiFromSession(true);
+          }}
+          onHslChange={(channel, patch) => {
+            if (!selectedFound) return;
+            sessionRef.current.beginGesture();
+            sessionRef.current.updateGesturePreview((draft) => {
+              const found = findClipInTimeline(draft, selectedFound.clip.id);
+              if (!found) return;
+              const hsl = found.clip.hsl ?? createEmptyHsl();
+              hsl[channel] = { ...(hsl[channel] ?? { hue: 0, sat: 0, lum: 0 }), ...patch };
+              found.clip.hsl = hsl;
+            });
+            setTimeline(sessionRef.current.snapshot());
+            scheduleScrub(playheadRef.current);
+          }}
+          onHslCommit={() => {
+            sessionRef.current.commitGesture();
+            syncUiFromSession(true);
+          }}
+          onLutChange={(val) => {
+            if (!selectedFound) return;
+            sessionRef.current.beginGesture();
+            sessionRef.current.updateGesturePreview((draft) => {
+              const found = findClipInTimeline(draft, selectedFound.clip.id);
+              if (!found) return;
+              const fx = found.clip.effects.find((e) => e.type === 'lut');
+              if (fx) fx.intensity = val;
+              else found.clip.effects.push({ type: 'lut', id: 'warm_cinema_01', intensity: val });
+            });
+            setTimeline(sessionRef.current.snapshot());
+            scheduleScrub(playheadRef.current);
+          }}
+          onLutCommit={() => {
+            sessionRef.current.commitGesture();
+            syncUiFromSession(true);
+          }}
+          onUploadCubeLut={(f) => void handleUploadCubeLut(f)}
+          onMaskChange={(patch) => {
+            if (!selectedFound) return;
+            sessionRef.current.applyEdit((draft) => {
+              const found = findClipInTimeline(draft, selectedFound.clip.id);
+              if (found) {
+                found.clip.mask = { ...(found.clip.mask ?? DEFAULT_MASK), ...patch };
+              }
+            });
+            syncUiFromSession(true);
+            scheduleScrub(playheadRef.current);
+          }}
+          onChromaKeyChange={(patch) => {
+            if (!selectedFound) return;
+            sessionRef.current.applyEdit((draft) => {
+              const found = findClipInTimeline(draft, selectedFound.clip.id);
+              if (found) {
+                found.clip.chromaKey = {
+                  ...(found.clip.chromaKey ?? DEFAULT_CHROMA_KEY),
+                  ...patch,
+                };
+              }
+            });
+            syncUiFromSession(true);
+            scheduleScrub(playheadRef.current);
+          }}
+          onBlendModeChange={(mode) => {
+            if (!selectedFound) return;
+            sessionRef.current.applyEdit((draft) => {
+              const found = findClipInTimeline(draft, selectedFound.clip.id);
+              if (found) found.clip.blendMode = mode;
+            });
+            syncUiFromSession(true);
+            scheduleScrub(playheadRef.current);
+          }}
+          onSpeedChange={(speed) => {
+            if (!selectedFound) return;
+            sessionRef.current.applyEdit((draft) => {
+              const found = findClipInTimeline(draft, selectedFound.clip.id);
+              if (found) found.clip.speed = speed;
+            });
+            syncUiFromSession(true);
+            scheduleScrub(playheadRef.current);
+          }}
+          onReverseToggle={() => {
+            if (!selectedFound) return;
+            sessionRef.current.applyEdit((draft) => {
+              const found = findClipInTimeline(draft, selectedFound.clip.id);
+              if (found) found.clip.reverse = !found.clip.reverse;
+            });
+            syncUiFromSession(true);
+            scheduleScrub(playheadRef.current);
+          }}
+          onAddTextClip={handleAddTextClip}
+          onUpdateTextStyle={(patch) => {
+            if (!selectedFound) return;
+            sessionRef.current.applyEdit((draft) => {
+              const found = findClipInTimeline(draft, selectedFound.clip.id);
+              if (found && found.clip.textStyle) {
+                found.clip.textStyle = { ...found.clip.textStyle, ...patch };
+              }
+            });
+            syncUiFromSession(true);
+            scheduleScrub(playheadRef.current);
+          }}
+          onDetectBeats={handleDetectBeats}
+          onTrimSilenceVad={handleTrimSilenceVad}
+          onAutoDuckAudio={handleAutoDuckAudio}
+          onAutoCaptions={handleAutoCaptions}
+        />
+      </div>
+
+      <TimelinePane
+        timeline={timeline}
+        playheadUs={playheadUs}
+        durationUs={durationUs}
+        selectedClipId={selectedClipId}
+        waveformPeaks={waveformPeaks}
+        onSelectClip={(id) => setSelectedClipId(id)}
+        onScrub={(ptsUs) => {
+          setIsPlaying(false);
+          scheduleScrub(ptsUs);
+        }}
+        onSplit={handleSplitAtPlayhead}
+        onDuplicate={handleDuplicateSelected}
+        onDelete={handleDeleteSelected}
+        onAddAdjustmentLut={handleAddAdjustmentLut}
+        onAddTextClip={handleAddTextClip}
+        onAddTransition={handleAddTransition}
+        onTrimStart={handleTrimStart}
+      />
+    </div>
+  );
+}
