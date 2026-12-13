@@ -31,6 +31,14 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(editgo_core PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 endif()
 
+if(ANDROID)
+    add_library(editgo_jni SHARED
+        bindings/jni/editgo_jni.cpp
+        bindings/jsi/EditGoJsiHostObject.cpp
+    )
+    target_link_libraries(editgo_jni PRIVATE editgo_core log android)
+endif()
+
 if(EDITGO_BUILD_TESTS)
     enable_testing()
     add_executable(editgo_tests

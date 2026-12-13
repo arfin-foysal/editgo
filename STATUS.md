@@ -14,7 +14,7 @@
 - `packages/schema/`, `packages/ai-client/` — **@editgo/schema (5 Tests) + @editgo/ai-client Shared SDK Passing**
 - `services/api/`, `services/gpu-workers/` — **Phase 3–4 Cloud Sync, Credits, AI Copilot DSL & Client Review API (4 API Integration Tests Passing)**
 - `apps/web/` — **Phase 0–4 PC Web Pro Studio (`tsc --noEmit && vite build` + Phase 4 DSP/Color tests passing)**
-- `apps/mobile/` — Pending Mobile (React Native + Android Media3/GLES + iOS AVFoundation/Metal)
+- `apps/mobile/` — **Phase 0 Mobile & Tablet Studio Scaffolded (`apps/mobile/android/` Media3/GLES + `apps/mobile/ios/` AVFoundation/Metal + `engine/bindings/{jsi,jni,objc}` + 3 Unit Tests Passing; native NDK/Xcode compile pending SDK)**
 
 ---
 
@@ -25,7 +25,11 @@
 - [x] **Client Review Mode (Schema + C++20 + API + Web UI):**
   - Typed `ReviewMarker` + `reviewMarkers` & `add_review_marker` / `apply_color_grade` DSL ops synced across `packages/schema`, `engine/core`, `engine/serialization`, and `engine/dsl`.
   - Passcode-protected, expiring share links (`POST /v1/reviews`, `GET /v1/reviews/:id`, `POST /v1/reviews/:id/markers`, `PATCH /v1/reviews/:id/markers/:markerId`) syncing client feedback directly back onto the timeline ruler (`⚑` pins) and `ClientReviewModal`.
-- [ ] **Next Targets:** Mobile Apps (`apps/mobile/` + Phase 0 NDK/Metal PoC), Tablet/iPad Landscape Studio UI, and production Postgres/Redis + GPU container deployment.
+- [x] **Mobile Foundation & Phase 0 Native PoC (`apps/mobile/` + `engine/bindings/{jsi,jni,objc}/`):**
+  - C++20 JSI HostObject (`EditGoJsiHostObject`), zero-alloc JNI packed `ByteBuffer` bridge (`editgo_jni.cpp`), and Objective-C++ bridge (`EditGoEngineBridge.mm`).
+  - Android Media3 `Transformer` + `DecoderPool` (max 3 decoders) + zero-copy `GL_TEXTURE_EXTERNAL_OES` merged shader (`EditGoGlesRenderer.kt`), and iOS Metal `CVMetalTextureCache` (`EditGoMetalRenderer.swift`) + `AVFoundationExporter.swift` (`beginBackgroundTask` + `AVAudioSession` guard).
+  - Responsive Portrait Mobile vs Tablet/iPad Landscape Studio layout (`computeStudioPaneLayout`) + Phase 0 timeline validator (`apps/mobile/test/mobile.test.mjs`).
+- [ ] **Next Targets:** Native NDK/Xcode device benchmarks & Golden Frame CI parity, plus production Postgres/Redis + GPU container deployment.
 
 ---
 

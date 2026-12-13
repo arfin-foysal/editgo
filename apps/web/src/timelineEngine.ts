@@ -4,6 +4,31 @@ export type EasingKind = 'linear' | 'ease_in' | 'ease_out' | 'ease_in_out' | 'cu
 export type MaskShape = 'none' | 'circle' | 'rect' | 'linear';
 export type BlendMode = 'normal' | 'overlay' | 'multiply' | 'screen' | 'soft_light';
 export type TransitionKind = 'dissolve' | 'whip_pan' | 'zoom' | 'glitch';
+export type VideoEffectKind = 'none' | 'vhs' | 'shake' | 'chromatic' | 'bokeh_blur' | 'light_leak';
+export type SpeedCurvePreset = 'normal' | 'montage' | 'hero' | 'bullet' | 'jump_cut' | 'flash_in';
+
+export interface VideoEffectSpec {
+  type: VideoEffectKind;
+  intensity: number; // [0..1]
+}
+
+export interface AutoCutoutSpec {
+  enabled: boolean;
+  softness: number; // [0.02..0.4]
+  outlineWidth: number; // [0..0.04]
+  outlineColor: string;
+}
+
+export interface SpeedCurveNode {
+  u: number; // [0..1] normalized clip progress
+  speed: number; // [0.25..4.0]
+}
+
+export interface StickerSpec {
+  emoji: string;
+  label: string;
+  size: number;
+}
 export type HslChannel =
   | 'red'
   | 'orange'
@@ -93,20 +118,27 @@ export interface ClipSpec {
   sourceInUs: number;
   sourceOutUs: number;
   speed: number;
+  speedCurvePreset?: SpeedCurvePreset;
+  speedCurve?: SpeedCurveNode[];
+  freezePtsUs?: number;
   reverse?: boolean;
   blendMode?: BlendMode;
   colorGrade?: ColorGradeSpec;
+  faceRetouch?: number; // [0..1]
   hsl?: Partial<HslGradingMap>;
   chromaKey?: ChromaKeySpec;
+  autoCutout?: AutoCutoutSpec;
+  videoEffect?: VideoEffectSpec;
   mask?: MaskSpec;
   textStyle?: TextOverlaySpec;
+  stickerStyle?: StickerSpec;
   effects: EffectSpec[];
   keyframes: Record<string, KeyframeNode[]>;
 }
 
 export interface TrackSpec {
   id: string;
-  kind: 'video' | 'overlay' | 'adjustment' | 'text' | 'audio';
+  kind: 'video' | 'overlay' | 'adjustment' | 'text' | 'sticker' | 'audio';
   isMagnetic: boolean;
   clips: ClipSpec[];
   transitions?: TransitionSpec[];
@@ -173,6 +205,69 @@ export const DEFAULT_CHROMA_KEY: ChromaKeySpec = {
   spill: 0.5,
 };
 
+export const DEFAULT_AUTO_CUTOUT: AutoCutoutSpec = {
+  enabled: false,
+  softness: 0.14,
+  outlineWidth: 0.014,
+  outlineColor: '#fbbf24',
+};
+
+export const DEFAULT_VIDEO_EFFECT: VideoEffectSpec = {
+  type: 'none',
+  intensity: 0.65,
+};
+
+export const SPEED_CURVE_PRESETS: Record<SpeedCurvePreset, SpeedCurveNode[]> = {
+  normal: [
+    { u: 0, speed: 1 },
+    { u: 0.2, speed: 1 },
+    { u: 0.4, speed: 1 },
+    { u: 0.6, speed: 1 },
+    { u: 0.8, speed: 1 },
+    { u: 1, speed: 1 },
+  ],
+  montage: [
+    { u: 0, speed: 2.4 },
+    { u: 0.2, speed: 1.8 },
+    { u: 0.4, speed: 0.6 },
+    { u: 0.6, speed: 0.6 },
+    { u: 0.8, speed: 2.0 },
+    { u: 1, speed: 2.6 },
+  ],
+  hero: [
+    { u: 0, speed: 2.2 },
+    { u: 0.25, speed: 2.2 },
+    { u: 0.45, speed: 0.4 },
+    { u: 0.65, speed: 0.4 },
+    { u: 0.85, speed: 2.0 },
+    { u: 1, speed: 2.0 },
+  ],
+  bullet: [
+    { u: 0, speed: 3.0 },
+    { u: 0.2, speed: 0.5 },
+    { u: 0.45, speed: 0.35 },
+    { u: 0.7, speed: 0.5 },
+    { u: 0.85, speed: 2.4 },
+    { u: 1, speed: 3.0 },
+  ],
+  jump_cut: [
+    { u: 0, speed: 0.8 },
+    { u: 0.2, speed: 2.8 },
+    { u: 0.4, speed: 0.8 },
+    { u: 0.6, speed: 2.8 },
+    { u: 0.8, speed: 0.8 },
+    { u: 1, speed: 2.2 },
+  ],
+  flash_in: [
+    { u: 0, speed: 3.2 },
+    { u: 0.2, speed: 1.8 },
+    { u: 0.4, speed: 1.0 },
+    { u: 0.6, speed: 1.0 },
+    { u: 0.8, speed: 1.0 },
+    { u: 1, speed: 1.0 },
+  ],
+};
+
 export function createEmptyHsl(): HslGradingMap {
   return {
     red: { hue: 0, sat: 0, lum: 0 },
@@ -194,8 +289,11 @@ export interface EvaluatedVisualLayer {
   lutId: string;
   lutIntensity: number;
   colorGrade: ColorGradeSpec;
+  faceRetouch: number;
   hsl: HslGradingMap;
   chromaKey: ChromaKeySpec;
+  autoCutout: AutoCutoutSpec;
+  videoEffect: VideoEffectSpec;
   mask: MaskSpec;
   blendMode: BlendMode;
   scale: number;
@@ -216,10 +314,21 @@ export interface EvaluatedTextLayer {
   opacity: number;
 }
 
+export interface EvaluatedStickerLayer {
+  clipId: string;
+  style: StickerSpec;
+  posX: number;
+  posY: number;
+  scale: number;
+  rotationDeg: number;
+  opacity: number;
+}
+
 export interface EvaluatedRenderState {
   timelinePtsUs: number;
   visualLayers: EvaluatedVisualLayer[];
   textLayers: EvaluatedTextLayer[];
+  stickerLayers: EvaluatedStickerLayer[];
   audioVolume: number;
   lutIntensity: number;
 }
@@ -252,6 +361,7 @@ export function createInitialTimeline(): TimelineDoc {
       { id: 'trk_pip1', kind: 'overlay', isMagnetic: false, clips: [] },
       { id: 'trk_adj1', kind: 'adjustment', isMagnetic: false, clips: [] },
       { id: 'trk_txt1', kind: 'text', isMagnetic: false, clips: [] },
+      { id: 'trk_stk1', kind: 'sticker', isMagnetic: false, clips: [] },
       { id: 'trk_aud1', kind: 'audio', isMagnetic: false, clips: [] },
     ],
     beatMarkersUs: [],
@@ -427,6 +537,27 @@ function mergeHsl(partial?: Partial<HslGradingMap>): HslGradingMap {
   return base;
 }
 
+function integrateSpeedCurveUs(clip: ClipSpec, localUs: number): number {
+  const curve = clip.speedCurve;
+  if (!curve || curve.length < 2 || clip.durationUs <= 0) {
+    return Math.round(localUs * (clip.speed || 1));
+  }
+  const uTarget = Math.max(0, Math.min(1, localUs / clip.durationUs));
+  let integralNorm = 0;
+  for (let i = 1; i < curve.length; i++) {
+    const a = curve[i - 1];
+    const b = curve[i];
+    if (uTarget <= a.u) break;
+    const segEnd = Math.min(uTarget, b.u);
+    const span = b.u - a.u;
+    if (span <= 0) continue;
+    const t = (segEnd - a.u) / span;
+    const endSpeed = a.speed + (b.speed - a.speed) * t;
+    integralNorm += 0.5 * (a.speed + endSpeed) * (segEnd - a.u);
+  }
+  return Math.round(integralNorm * clip.durationUs);
+}
+
 export function evaluateTimelineAt(doc: TimelineDoc, timelinePtsUs: number): EvaluatedRenderState {
   const pts = Math.max(0, Math.round(timelinePtsUs));
   let globalLutId = 'warm_cinema_01';
@@ -447,6 +578,7 @@ export function evaluateTimelineAt(doc: TimelineDoc, timelinePtsUs: number): Eva
 
   const visualLayers: EvaluatedVisualLayer[] = [];
   const textLayers: EvaluatedTextLayer[] = [];
+  const stickerLayers: EvaluatedStickerLayer[] = [];
 
   for (const track of doc.tracks) {
     if (track.kind === 'text') {
@@ -459,6 +591,26 @@ export function evaluateTimelineAt(doc: TimelineDoc, timelinePtsUs: number): Eva
             posX: evalKf(clip.keyframes.posX, localUs, 0.0),
             posY: evalKf(clip.keyframes.posY, localUs, -0.68),
             scale: evalKf(clip.keyframes.scale, localUs, 1.0),
+            opacity: evalKf(clip.keyframes.opacity, localUs, 1.0),
+          });
+        }
+      }
+      continue;
+    }
+
+    if (track.kind === 'sticker') {
+      for (const clip of track.clips) {
+        if (pts >= clip.startUs && pts < clip.startUs + clip.durationUs && clip.stickerStyle) {
+          const localUs = pts - clip.startUs;
+          // Subtle CapCut-style pop-in bounce during first 180ms
+          const pop = localUs < 180_000 ? 0.65 + 0.35 * Math.sin((localUs / 180_000) * Math.PI * 0.65) * 1.08 : 1.0;
+          stickerLayers.push({
+            clipId: clip.id,
+            style: clip.stickerStyle,
+            posX: evalKf(clip.keyframes.posX, localUs, 0.0),
+            posY: evalKf(clip.keyframes.posY, localUs, 0.35),
+            scale: evalKf(clip.keyframes.scale, localUs, 1.0) * pop,
+            rotationDeg: evalKf(clip.keyframes.rotation, localUs, 0.0),
             opacity: evalKf(clip.keyframes.opacity, localUs, 1.0),
           });
         }
@@ -493,11 +645,13 @@ export function evaluateTimelineAt(doc: TimelineDoc, timelinePtsUs: number): Eva
     for (const clip of track.clips) {
       if (pts >= clip.startUs && pts < clip.startUs + clip.durationUs) {
         const localUs = pts - clip.startUs;
-        const speed = clip.speed || 1;
-        const scaled = Math.round(localUs * speed);
-        const sourcePtsUs = clip.reverse
-          ? Math.max(clip.sourceInUs, clip.sourceOutUs - scaled)
-          : Math.min(clip.sourceOutUs, clip.sourceInUs + scaled);
+        const scaled = integrateSpeedCurveUs(clip, localUs);
+        const sourcePtsUs =
+          clip.freezePtsUs !== undefined
+            ? clip.freezePtsUs
+            : clip.reverse
+              ? Math.max(clip.sourceInUs, clip.sourceOutUs - scaled)
+              : Math.min(clip.sourceOutUs, clip.sourceInUs + scaled);
         const lutFx = clip.effects.find((fx) => fx.type === 'lut');
         const isPip = track.kind === 'overlay';
         const lutIntensity = Math.max(lutFx?.intensity ?? 0, globalLutIntensity);
@@ -533,8 +687,11 @@ export function evaluateTimelineAt(doc: TimelineDoc, timelinePtsUs: number): Eva
           lutId: lutFx?.id ?? globalLutId,
           lutIntensity,
           colorGrade: clip.colorGrade ?? DEFAULT_COLOR_GRADE,
+          faceRetouch: clip.faceRetouch ?? 0,
           hsl: mergeHsl(clip.hsl),
           chromaKey: clip.chromaKey ?? DEFAULT_CHROMA_KEY,
+          autoCutout: clip.autoCutout ?? DEFAULT_AUTO_CUTOUT,
+          videoEffect: clip.videoEffect ?? DEFAULT_VIDEO_EFFECT,
           mask: clip.mask ?? DEFAULT_MASK,
           blendMode: clip.blendMode ?? 'normal',
           scale,
@@ -565,6 +722,7 @@ export function evaluateTimelineAt(doc: TimelineDoc, timelinePtsUs: number): Eva
     timelinePtsUs: pts,
     visualLayers,
     textLayers,
+    stickerLayers,
     audioVolume,
     lutIntensity: mainLut,
   };

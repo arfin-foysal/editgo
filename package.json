@@ -14,6 +14,7 @@
     "test:schema": "node --test packages/schema/test/schema.test.mjs",
     "test:api": "node --test services/api/test/api.test.mjs",
     "test:web": "node --test apps/web/test/phase4.test.ts",
+    "test:mobile": "node --test apps/mobile/test/mobile.test.mjs",
     "dev:api": "npm --workspace=@editgo/api run start",
     "dev:web": "npm --workspace=@editgo/web run dev",
     "build:web": "npm --workspace=@editgo/web run build",

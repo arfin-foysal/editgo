@@ -1,0 +1,15 @@
+{
+  "name": "@editgo/mobile",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "EditGo Mobile App (React Native New Architecture + Skia + JSI + Android Media3 / iOS AVFoundation)",
+  "scripts": {
+    "test": "node --test test/mobile.test.mjs"
+  },
+  "dependencies": {
+    "@editgo/ai-client": "*",
+    "@editgo/schema": "*"
+  }
+}
+
