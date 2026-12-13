@@ -5,13 +5,17 @@
 
 import {
   HSL_CHANNELS,
+  type AutoCutoutSpec,
   type BlendMode,
   type ChromaKeySpec,
   type ColorGradeSpec,
+  type EvaluatedStickerLayer,
   type EvaluatedTextLayer,
   type HslGradingMap,
   type MaskShape,
   type MaskSpec,
+  type VideoEffectKind,
+  type VideoEffectSpec,
 } from './timelineEngine';
 
 export interface LayerRenderInput {
@@ -19,11 +23,15 @@ export interface LayerRenderInput {
   lutIntensity: number;
   useCustomLut?: boolean;
   colorGrade?: ColorGradeSpec;
+  faceRetouch?: number;
   hsl?: HslGradingMap;
   chromaKey?: ChromaKeySpec;
+  autoCutout?: AutoCutoutSpec;
+  videoEffect?: VideoEffectSpec;
   mask?: MaskSpec;
   blendMode?: BlendMode;
   glitchStrength?: number;
+  timeSec?: number;
   scale: number;
   posX: number;
   posY: number;
@@ -43,8 +51,38 @@ export type GpuBackend = 'webgpu' | 'webgl2';
 export interface GpuCompositor {
   readonly backend: GpuBackend;
   setCustomLut: (lut: CustomLutUpload | null) => void;
-  renderLayers: (layers: LayerRenderInput[], textLayers?: EvaluatedTextLayer[]) => number;
+  renderLayers: (
+    layers: LayerRenderInput[],
+    textLayers?: EvaluatedTextLayer[],
+    stickerLayers?: EvaluatedStickerLayer[],
+    timeSec?: number,
+  ) => number;
   destroy: () => void;
+}
+
+function videoEffectCode(kind?: VideoEffectKind): number {
+  switch (kind) {
+    case 'vhs':
+      return 1;
+    case 'shake':
+      return 2;
+    case 'chromatic':
+      return 3;
+    case 'bokeh_blur':
+      return 4;
+    case 'light_leak':
+      return 5;
+    default:
+      return 0;
+  }
+}
+
+function parseHexRgb(hex?: string): [number, number, number] {
+  if (!hex || !hex.startsWith('#') || hex.length < 7) return [0.98, 0.75, 0.14];
+  const r = parseInt(hex.slice(1, 3), 16) / 255;
+  const g = parseInt(hex.slice(3, 5), 16) / 255;
+  const b = parseInt(hex.slice(5, 7), 16) / 255;
+  return [Number.isFinite(r) ? r : 0.98, Number.isFinite(g) ? g : 0.75, Number.isFinite(b) ? b : 0.14];
 }
 
 function maskShapeCode(shape?: MaskShape): number {
@@ -62,31 +100,43 @@ function maskShapeCode(shape?: MaskShape): number {
 
 const WGSL_SHADER = /* wgsl */ `
 struct Uniforms {
-  lutIntensity   : f32,
-  scale          : f32,
-  posX           : f32,
-  posY           : f32,
-  opacity        : f32,
-  rotationRad    : f32,
-  exposure       : f32,
-  contrast       : f32,
-  temperature    : f32,
-  saturation     : f32,
-  vignette       : f32,
-  maskShape      : f32,
-  maskFeather    : f32,
-  maskInvert     : f32,
-  hasCustomLut   : f32,
-  lutSize        : f32,
-  chromaEnabled  : f32,
-  chromaR        : f32,
-  chromaG        : f32,
-  chromaB        : f32,
-  chromaTol      : f32,
-  chromaSpill    : f32,
-  glitchStrength : f32,
-  _pad0          : f32,
-  hslShifts      : array<vec4<f32>, 8>, // x=hue, y=sat, z=lum
+  lutIntensity       : f32,
+  scale              : f32,
+  posX               : f32,
+  posY               : f32,
+  opacity            : f32,
+  rotationRad        : f32,
+  exposure           : f32,
+  contrast           : f32,
+  temperature        : f32,
+  saturation         : f32,
+  vignette           : f32,
+  maskShape          : f32,
+  maskFeather        : f32,
+  maskInvert         : f32,
+  hasCustomLut       : f32,
+  lutSize            : f32,
+  chromaEnabled      : f32,
+  chromaR            : f32,
+  chromaG            : f32,
+  chromaB            : f32,
+  chromaTol          : f32,
+  chromaSpill        : f32,
+  glitchStrength     : f32,
+  timeSec            : f32,
+  vfxType            : f32,
+  vfxIntensity       : f32,
+  faceRetouch        : f32,
+  cutoutEnabled      : f32,
+  cutoutSoftness     : f32,
+  cutoutOutlineWidth : f32,
+  cutoutOutlineR     : f32,
+  cutoutOutlineG     : f32,
+  cutoutOutlineB     : f32,
+  _pad0              : f32,
+  _pad1              : f32,
+  _pad2              : f32,
+  hslShifts          : array<vec4<f32>, 8>, // x=hue, y=sat, z=lum
 };
 
 @group(0) @binding(0) var uSampler : sampler;
@@ -245,14 +295,60 @@ fn computeMaskAlpha(uv : vec2<f32>) -> f32 {
 
 @fragment
 fn fsMain(in : VsOut) -> @location(0) vec4<f32> {
-  var sampled = textureSampleBaseClampToEdge(uExtTex, uSampler, in.uv);
-  if (u.glitchStrength > 0.001) {
-    let off = 0.015 * u.glitchStrength;
-    let sR = textureSampleBaseClampToEdge(uExtTex, uSampler, in.uv + vec2<f32>(off, 0.0)).r;
-    let sB = textureSampleBaseClampToEdge(uExtTex, uSampler, in.uv - vec2<f32>(off, 0.0)).b;
-    sampled = vec4<f32>(sR, sampled.g, sB, sampled.a);
+  var uv = in.uv;
+  let vfx = i32(u.vfxType + 0.5);
+  let vfxAmt = clamp(u.vfxIntensity, 0.0, 1.0);
+
+  if (vfx == 2 && vfxAmt > 0.01) {
+    // Camera Shake
+    let sx = sin(u.timeSec * 31.0) * 0.014 * vfxAmt;
+    let sy = cos(u.timeSec * 23.0) * 0.014 * vfxAmt;
+    uv = clamp(uv + vec2<f32>(sx, sy), vec2<f32>(0.0), vec2<f32>(1.0));
+  } else if (vfx == 1 && vfxAmt > 0.01) {
+    // Retro VHS scanline wobble
+    let wob = sin(uv.y * 80.0 + u.timeSec * 14.0) * 0.004 * vfxAmt;
+    uv = clamp(uv + vec2<f32>(wob, 0.0), vec2<f32>(0.0), vec2<f32>(1.0));
   }
+
+  var sampled = textureSampleBaseClampToEdge(uExtTex, uSampler, uv);
+  if (u.glitchStrength > 0.001 || (vfx == 3 && vfxAmt > 0.01)) {
+    let off = select(0.015 * u.glitchStrength, 0.016 * vfxAmt * length(uv - vec2<f32>(0.5)), vfx == 3);
+    let sR = textureSampleBaseClampToEdge(uExtTex, uSampler, uv + vec2<f32>(off, 0.0)).r;
+    let sB = textureSampleBaseClampToEdge(uExtTex, uSampler, uv - vec2<f32>(off, 0.0)).b;
+    sampled = vec4<f32>(sR, sampled.g, sB, sampled.a);
+  } else if (vfx == 4 && vfxAmt > 0.01) {
+    // Bokeh radial soft blur
+    let r = 0.008 * vfxAmt;
+    let b1 = textureSampleBaseClampToEdge(uExtTex, uSampler, uv + vec2<f32>(r, 0.0));
+    let b2 = textureSampleBaseClampToEdge(uExtTex, uSampler, uv - vec2<f32>(r, 0.0));
+    let b3 = textureSampleBaseClampToEdge(uExtTex, uSampler, uv + vec2<f32>(0.0, r));
+    let b4 = textureSampleBaseClampToEdge(uExtTex, uSampler, uv - vec2<f32>(0.0, r));
+    sampled = (sampled + b1 + b2 + b3 + b4) * 0.2;
+  }
+
   var rgb = sampled.rgb;
+  if (vfx == 1 && vfxAmt > 0.01) {
+    let scan = 1.0 - 0.14 * vfxAmt * (0.5 + 0.5 * sin(uv.y * 280.0));
+    rgb = rgb * scan;
+  } else if (vfx == 5 && vfxAmt > 0.01) {
+    // Warm Light Leak flare
+    let leakPos = vec2<f32>(0.18 + 0.1 * sin(u.timeSec * 1.4), 0.22);
+    let leak = exp(-distance(uv, leakPos) * 2.6) * vfxAmt;
+    rgb = clamp(rgb + vec3<f32>(0.95, 0.45, 0.15) * leak * 0.7, vec3<f32>(0.0), vec3<f32>(1.0));
+  }
+
+  if (u.faceRetouch > 0.01) {
+    // Skin-tone selective micro-smoothing & healthy lift
+    let isSkin = step(0.32, rgb.r) * step(rgb.b, rgb.r * 0.92) * step(rgb.g * 0.65, rgb.r);
+    let blur = (
+      textureSampleBaseClampToEdge(uExtTex, uSampler, uv + vec2<f32>(0.003, 0.0)).rgb +
+      textureSampleBaseClampToEdge(uExtTex, uSampler, uv - vec2<f32>(0.003, 0.0)).rgb +
+      textureSampleBaseClampToEdge(uExtTex, uSampler, uv + vec2<f32>(0.0, 0.003)).rgb +
+      textureSampleBaseClampToEdge(uExtTex, uSampler, uv - vec2<f32>(0.0, 0.003)).rgb
+    ) * 0.25;
+    rgb = mix(rgb, blur * 1.04 + vec3<f32>(0.02, 0.015, 0.01), isSkin * u.faceRetouch * 0.65);
+  }
+
   var keyAlpha = 1.0;
   if (u.chromaEnabled > 0.5) {
     let keyCol = vec3<f32>(u.chromaR, u.chromaG, u.chromaB);
@@ -262,8 +358,27 @@ fn fsMain(in : VsOut) -> @location(0) vec4<f32> {
     let spill = max(0.0, rgb.g - maxRB) * u.chromaSpill;
     rgb.g = rgb.g - spill;
   }
-  let graded = applyColorAndLut(rgb, in.uv);
-  let alpha = sampled.a * u.opacity * computeMaskAlpha(in.uv) * keyAlpha;
+
+  if (u.cutoutEnabled > 0.5) {
+    // Edge-aware foreground subject silhouette & background color separation (no green screen)
+    let bgSample = textureSampleBaseClampToEdge(uExtTex, uSampler, vec2<f32>(0.04, 0.04)).rgb;
+    let colorDiff = distance(rgb, bgSample);
+    let subjCenter = vec2<f32>(0.5, 0.52);
+    let ovalDist = length((uv - subjCenter) * vec2<f32>(1.55, 1.05));
+    let soft = max(0.02, u.cutoutSoftness);
+    let fgScore = clamp((1.0 - ovalDist) * 0.65 + colorDiff * 1.15, 0.0, 1.0);
+    let fgAlpha = smoothstep(0.36 - soft * 0.5, 0.36 + soft * 0.5, fgScore);
+    keyAlpha = keyAlpha * fgAlpha;
+    if (u.cutoutOutlineWidth > 0.001) {
+      let edgeBand = smoothstep(0.0, 0.25, fgAlpha) * (1.0 - smoothstep(0.65, 0.95, fgAlpha));
+      let strokeCol = vec3<f32>(u.cutoutOutlineR, u.cutoutOutlineG, u.cutoutOutlineB);
+      rgb = mix(rgb, strokeCol, clamp(edgeBand * (u.cutoutOutlineWidth * 45.0), 0.0, 1.0));
+      keyAlpha = max(keyAlpha, edgeBand * 0.9);
+    }
+  }
+
+  let graded = applyColorAndLut(rgb, uv);
+  let alpha = sampled.a * u.opacity * computeMaskAlpha(uv) * keyAlpha;
   return vec4<f32>(graded, alpha);
 }
 `;
@@ -317,6 +432,14 @@ uniform vec3 uChromaKey;
 uniform float uChromaTol;
 uniform float uChromaSpill;
 uniform float uGlitchStrength;
+uniform float uTimeSec;
+uniform float uVfxType;
+uniform float uVfxIntensity;
+uniform float uFaceRetouch;
+uniform float uCutoutEnabled;
+uniform float uCutoutSoftness;
+uniform float uCutoutOutlineWidth;
+uniform vec3 uCutoutOutlineColor;
 uniform vec3 uHslShifts[8];
 
 in vec2 vUv;
@@ -439,13 +562,54 @@ float computeMaskAlpha(vec2 uv) {
 }
 
 void main() {
-  vec4 sampled = texture(uTex, vUv);
-  if (uGlitchStrength > 0.001) {
-    float off = 0.015 * uGlitchStrength;
-    sampled.r = texture(uTex, vUv + vec2(off, 0.0)).r;
-    sampled.b = texture(uTex, vUv - vec2(off, 0.0)).b;
+  vec2 uv = vUv;
+  int vfx = int(uVfxType + 0.5);
+  float vfxAmt = clamp(uVfxIntensity, 0.0, 1.0);
+
+  if (vfx == 2 && vfxAmt > 0.01) {
+    float sx = sin(uTimeSec * 31.0) * 0.014 * vfxAmt;
+    float sy = cos(uTimeSec * 23.0) * 0.014 * vfxAmt;
+    uv = clamp(uv + vec2(sx, sy), 0.0, 1.0);
+  } else if (vfx == 1 && vfxAmt > 0.01) {
+    float wob = sin(uv.y * 80.0 + uTimeSec * 14.0) * 0.004 * vfxAmt;
+    uv = clamp(uv + vec2(wob, 0.0), 0.0, 1.0);
   }
+
+  vec4 sampled = texture(uTex, uv);
+  if (uGlitchStrength > 0.001 || (vfx == 3 && vfxAmt > 0.01)) {
+    float off = (vfx == 3) ? (0.016 * vfxAmt * length(uv - vec2(0.5))) : (0.015 * uGlitchStrength);
+    sampled.r = texture(uTex, uv + vec2(off, 0.0)).r;
+    sampled.b = texture(uTex, uv - vec2(off, 0.0)).b;
+  } else if (vfx == 4 && vfxAmt > 0.01) {
+    float r = 0.008 * vfxAmt;
+    vec4 b1 = texture(uTex, uv + vec2(r, 0.0));
+    vec4 b2 = texture(uTex, uv - vec2(r, 0.0));
+    vec4 b3 = texture(uTex, uv + vec2(0.0, r));
+    vec4 b4 = texture(uTex, uv - vec2(0.0, r));
+    sampled = (sampled + b1 + b2 + b3 + b4) * 0.2;
+  }
+
   vec3 rgb = sampled.rgb;
+  if (vfx == 1 && vfxAmt > 0.01) {
+    float scan = 1.0 - 0.14 * vfxAmt * (0.5 + 0.5 * sin(uv.y * 280.0));
+    rgb *= scan;
+  } else if (vfx == 5 && vfxAmt > 0.01) {
+    vec2 leakPos = vec2(0.18 + 0.1 * sin(uTimeSec * 1.4), 0.22);
+    float leak = exp(-distance(uv, leakPos) * 2.6) * vfxAmt;
+    rgb = clamp(rgb + vec3(0.95, 0.45, 0.15) * leak * 0.7, 0.0, 1.0);
+  }
+
+  if (uFaceRetouch > 0.01) {
+    float isSkin = step(0.32, rgb.r) * step(rgb.b, rgb.r * 0.92) * step(rgb.g * 0.65, rgb.r);
+    vec3 blur = (
+      texture(uTex, uv + vec2(0.003, 0.0)).rgb +
+      texture(uTex, uv - vec2(0.003, 0.0)).rgb +
+      texture(uTex, uv + vec2(0.0, 0.003)).rgb +
+      texture(uTex, uv - vec2(0.0, 0.003)).rgb
+    ) * 0.25;
+    rgb = mix(rgb, blur * 1.04 + vec3(0.02, 0.015, 0.01), isSkin * uFaceRetouch * 0.65);
+  }
+
   float keyAlpha = 1.0;
   if (uChromaEnabled > 0.5) {
     float dist = distance(rgb, uChromaKey);
@@ -454,8 +618,25 @@ void main() {
     float spill = max(0.0, rgb.g - maxRB) * uChromaSpill;
     rgb.g -= spill;
   }
-  vec3 graded = applyColorAndLut(rgb, vUv);
-  float alpha = sampled.a * uOpacity * computeMaskAlpha(vUv) * keyAlpha;
+
+  if (uCutoutEnabled > 0.5) {
+    vec3 bgSample = texture(uTex, vec2(0.04, 0.04)).rgb;
+    float colorDiff = distance(rgb, bgSample);
+    vec2 subjCenter = vec2(0.5, 0.52);
+    float ovalDist = length((uv - subjCenter) * vec2(1.55, 1.05));
+    float soft = max(0.02, uCutoutSoftness);
+    float fgScore = clamp((1.0 - ovalDist) * 0.65 + colorDiff * 1.15, 0.0, 1.0);
+    float fgAlpha = smoothstep(0.36 - soft * 0.5, 0.36 + soft * 0.5, fgScore);
+    keyAlpha *= fgAlpha;
+    if (uCutoutOutlineWidth > 0.001) {
+      float edgeBand = smoothstep(0.0, 0.25, fgAlpha) * (1.0 - smoothstep(0.65, 0.95, fgAlpha));
+      rgb = mix(rgb, uCutoutOutlineColor, clamp(edgeBand * (uCutoutOutlineWidth * 45.0), 0.0, 1.0));
+      keyAlpha = max(keyAlpha, edgeBand * 0.9);
+    }
+  }
+
+  vec3 graded = applyColorAndLut(rgb, uv);
+  float alpha = sampled.a * uOpacity * computeMaskAlpha(uv) * keyAlpha;
   fragColor = vec4(graded, alpha);
 }
 `;
@@ -511,7 +692,45 @@ function buildTextLayerFrame(
   };
 }
 
-const MAX_UNIFORM_LAYERS = 8;
+function buildStickerLayerFrame(
+  canvas: OffscreenCanvas,
+  ctx: OffscreenCanvasRenderingContext2D,
+  sticker: EvaluatedStickerLayer,
+): LayerRenderInput {
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  const size = Math.max(48, Math.round(sticker.style.size));
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `${size}px "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif`;
+  ctx.fillText(sticker.style.emoji, w * 0.5, h * 0.44);
+
+  if (sticker.style.label) {
+    ctx.font = '800 26px Inter, system-ui, sans-serif';
+    ctx.fillStyle = '#0f172a';
+    const labelW = Math.min(w - 24, ctx.measureText(sticker.style.label).width + 28);
+    ctx.beginPath();
+    ctx.roundRect(w * 0.5 - labelW * 0.5, h * 0.68, labelW, 38, 12);
+    ctx.fill();
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillText(sticker.style.label, w * 0.5, h * 0.68 + 19);
+  }
+
+  const frame = new VideoFrame(canvas, { timestamp: 0 });
+  return {
+    frame,
+    lutIntensity: 0,
+    scale: sticker.scale,
+    posX: sticker.posX,
+    posY: sticker.posY,
+    rotationDeg: sticker.rotationDeg,
+    opacity: sticker.opacity,
+  };
+}
+
+const MAX_UNIFORM_LAYERS = 12;
 
 async function createWebGpuCompositor(
   canvas: HTMLCanvasElement | OffscreenCanvas,
@@ -550,17 +769,19 @@ async function createWebGpuCompositor(
   });
 
   const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
-  // 24 scalar floats + 8 * 4 floats = 56 floats = 224 bytes per layer
+  // 36 scalar floats + 8 * 4 floats = 68 floats = 272 bytes per layer
   const uniformPool = Array.from({ length: MAX_UNIFORM_LAYERS }, () =>
     device.createBuffer({
-      size: 224,
+      size: 272,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     }),
   );
-  const uniformScratch = new Float32Array(56);
+  const uniformScratch = new Float32Array(68);
 
   const textCanvas = new OffscreenCanvas(1280, 220);
   const textCtx = textCanvas.getContext('2d')!;
+  const stickerCanvas = new OffscreenCanvas(320, 320);
+  const stickerCtx = stickerCanvas.getContext('2d')!;
 
   let customLutSize = 0;
   let lutTex = (device as unknown as { createTexture: (d: unknown) => { createView: () => unknown; destroy: () => void } }).createTexture({
@@ -590,9 +811,17 @@ async function createWebGpuCompositor(
         [lut.width, lut.height, 1],
       );
     },
-    renderLayers(layers: LayerRenderInput[], textLayers: EvaluatedTextLayer[] = []): number {
+    renderLayers(
+      layers: LayerRenderInput[],
+      textLayers: EvaluatedTextLayer[] = [],
+      stickerLayers: EvaluatedStickerLayer[] = [],
+      timeSec = 0,
+    ): number {
       const t0 = performance.now();
       const allLayers: LayerRenderInput[] = [...layers];
+      for (const st of stickerLayers) {
+        allLayers.push(buildStickerLayerFrame(stickerCanvas, stickerCtx, st));
+      }
       for (const tl of textLayers) {
         allLayers.push(buildTextLayerFrame(textCanvas, textCtx, tl));
       }
@@ -619,6 +848,9 @@ async function createWebGpuCompositor(
           const cg = layer.colorGrade;
           const mk = layer.mask;
           const ck = layer.chromaKey;
+          const co = layer.autoCutout;
+          const ve = layer.videoEffect;
+          const outRgb = parseHexRgb(co?.outlineColor);
           uniformScratch.fill(0);
           uniformScratch[0] = layer.lutIntensity;
           uniformScratch[1] = layer.scale;
@@ -643,12 +875,22 @@ async function createWebGpuCompositor(
           uniformScratch[20] = ck?.tolerance ?? 0.24;
           uniformScratch[21] = ck?.spill ?? 0.5;
           uniformScratch[22] = layer.glitchStrength ?? 0;
+          uniformScratch[23] = layer.timeSec ?? timeSec;
+          uniformScratch[24] = videoEffectCode(ve?.type);
+          uniformScratch[25] = ve?.intensity ?? 0;
+          uniformScratch[26] = layer.faceRetouch ?? 0;
+          uniformScratch[27] = co?.enabled ? 1 : 0;
+          uniformScratch[28] = co?.softness ?? 0.14;
+          uniformScratch[29] = co?.outlineWidth ?? 0;
+          uniformScratch[30] = outRgb[0];
+          uniformScratch[31] = outRgb[1];
+          uniformScratch[32] = outRgb[2];
           if (layer.hsl) {
             HSL_CHANNELS.forEach((ch, idx) => {
               const s = layer.hsl![ch];
-              uniformScratch[24 + idx * 4] = s.hue;
-              uniformScratch[24 + idx * 4 + 1] = s.sat;
-              uniformScratch[24 + idx * 4 + 2] = s.lum;
+              uniformScratch[36 + idx * 4] = s.hue;
+              uniformScratch[36 + idx * 4 + 1] = s.sat;
+              uniformScratch[36 + idx * 4 + 2] = s.lum;
             });
           }
           device.queue.writeBuffer(uniformPool[i], 0, uniformScratch);
@@ -754,6 +996,8 @@ function createWebGl2Compositor(canvas: HTMLCanvasElement | OffscreenCanvas): Gp
   let customLutSize = 0;
   const textCanvas = new OffscreenCanvas(1280, 220);
   const textCtx = textCanvas.getContext('2d')!;
+  const stickerCanvas = new OffscreenCanvas(320, 320);
+  const stickerCtx = stickerCanvas.getContext('2d')!;
   const hslScratch = new Float32Array(24);
 
   const loc = {
@@ -779,6 +1023,14 @@ function createWebGl2Compositor(canvas: HTMLCanvasElement | OffscreenCanvas): Gp
     uChromaTol: gl.getUniformLocation(program, 'uChromaTol'),
     uChromaSpill: gl.getUniformLocation(program, 'uChromaSpill'),
     uGlitchStrength: gl.getUniformLocation(program, 'uGlitchStrength'),
+    uTimeSec: gl.getUniformLocation(program, 'uTimeSec'),
+    uVfxType: gl.getUniformLocation(program, 'uVfxType'),
+    uVfxIntensity: gl.getUniformLocation(program, 'uVfxIntensity'),
+    uFaceRetouch: gl.getUniformLocation(program, 'uFaceRetouch'),
+    uCutoutEnabled: gl.getUniformLocation(program, 'uCutoutEnabled'),
+    uCutoutSoftness: gl.getUniformLocation(program, 'uCutoutSoftness'),
+    uCutoutOutlineWidth: gl.getUniformLocation(program, 'uCutoutOutlineWidth'),
+    uCutoutOutlineColor: gl.getUniformLocation(program, 'uCutoutOutlineColor'),
     uHslShifts: gl.getUniformLocation(program, 'uHslShifts'),
   };
 
@@ -793,9 +1045,17 @@ function createWebGl2Compositor(canvas: HTMLCanvasElement | OffscreenCanvas): Gp
       gl.bindTexture(gl.TEXTURE_2D, lutTex);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, lut.width, lut.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, lut.pixels);
     },
-    renderLayers(layers: LayerRenderInput[], textLayers: EvaluatedTextLayer[] = []): number {
+    renderLayers(
+      layers: LayerRenderInput[],
+      textLayers: EvaluatedTextLayer[] = [],
+      stickerLayers: EvaluatedStickerLayer[] = [],
+      timeSec = 0,
+    ): number {
       const t0 = performance.now();
       const allLayers: LayerRenderInput[] = [...layers];
+      for (const st of stickerLayers) {
+        allLayers.push(buildStickerLayerFrame(stickerCanvas, stickerCtx, st));
+      }
       for (const tl of textLayers) {
         allLayers.push(buildTextLayerFrame(textCanvas, textCtx, tl));
       }
@@ -821,6 +1081,9 @@ function createWebGl2Compositor(canvas: HTMLCanvasElement | OffscreenCanvas): Gp
           const cg = layer.colorGrade;
           const mk = layer.mask;
           const ck = layer.chromaKey;
+          const co = layer.autoCutout;
+          const ve = layer.videoEffect;
+          const outRgb = parseHexRgb(co?.outlineColor);
           gl.uniform1f(loc.uScale, layer.scale);
           gl.uniform2f(loc.uOffset, layer.posX, layer.posY);
           gl.uniform1f(loc.uRotationRad, ((layer.rotationDeg ?? 0) * Math.PI) / 180);
@@ -846,6 +1109,14 @@ function createWebGl2Compositor(canvas: HTMLCanvasElement | OffscreenCanvas): Gp
           gl.uniform1f(loc.uChromaTol, ck?.tolerance ?? 0.24);
           gl.uniform1f(loc.uChromaSpill, ck?.spill ?? 0.5);
           gl.uniform1f(loc.uGlitchStrength, layer.glitchStrength ?? 0);
+          gl.uniform1f(loc.uTimeSec, layer.timeSec ?? timeSec);
+          gl.uniform1f(loc.uVfxType, videoEffectCode(ve?.type));
+          gl.uniform1f(loc.uVfxIntensity, ve?.intensity ?? 0);
+          gl.uniform1f(loc.uFaceRetouch, layer.faceRetouch ?? 0);
+          gl.uniform1f(loc.uCutoutEnabled, co?.enabled ? 1 : 0);
+          gl.uniform1f(loc.uCutoutSoftness, co?.softness ?? 0.14);
+          gl.uniform1f(loc.uCutoutOutlineWidth, co?.outlineWidth ?? 0);
+          gl.uniform3f(loc.uCutoutOutlineColor, outRgb[0], outRgb[1], outRgb[2]);
 
           hslScratch.fill(0);
           if (layer.hsl) {

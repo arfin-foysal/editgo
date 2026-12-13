@@ -750,6 +750,12 @@ export class WebTimelineSession {
       if (audIdx >= 0) this.current.tracks.splice(audIdx, 0, txtTrack);
       else this.current.tracks.push(txtTrack);
     }
+    if (!this.current.tracks.some((t) => t.kind === 'sticker')) {
+      const audIdx = this.current.tracks.findIndex((t) => t.kind === 'audio');
+      const stkTrack: TrackSpec = { id: 'trk_stk1', kind: 'sticker', isMagnetic: false, clips: [] };
+      if (audIdx >= 0) this.current.tracks.splice(audIdx, 0, stkTrack);
+      else this.current.tracks.push(stkTrack);
+    }
     this.undoStack = [];
     this.redoStack = [];
     this.gestureBaseline = null;

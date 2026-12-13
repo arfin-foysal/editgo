@@ -1,11 +1,14 @@
 import { useState } from 'react';
 import {
+  DEFAULT_AUTO_CUTOUT,
   DEFAULT_CHROMA_KEY,
   DEFAULT_COLOR_GRADE,
   DEFAULT_MASK,
   evaluateEasing,
   getClipPropAt,
   HSL_CHANNELS,
+  SPEED_CURVE_PRESETS,
+  type AutoCutoutSpec,
   type BlendMode,
   type ChromaKeySpec,
   type ClipSpec,
@@ -15,6 +18,7 @@ import {
   type HslChannelShift,
   type MaskShape,
   type MaskSpec,
+  type SpeedCurvePreset,
   type TextOverlaySpec,
   type TimelineDoc,
 } from '../timelineEngine';
@@ -57,10 +61,17 @@ interface InspectorPanelProps {
   onMaskChange: (patch: Partial<MaskSpec>) => void;
   onChromaKeyChange: (patch: Partial<ChromaKeySpec>) => void;
   onBlendModeChange: (mode: BlendMode) => void;
+  onAutoCutoutChange: (patch: Partial<AutoCutoutSpec>) => void;
+  onFaceRetouchChange: (val: number) => void;
   onSpeedChange: (speed: number) => void;
+  onSpeedCurveChange: (preset: SpeedCurvePreset) => void;
+  onFreezeFrame: () => void;
+  onAutoReframe: () => void;
   onReverseToggle: () => void;
   onAddTextClip: () => void;
   onUpdateTextStyle: (patch: Partial<TextOverlaySpec>) => void;
+  onJumpToTimeUs: (timeUs: number) => void;
+  onTextBasedCut: (captionClipId: string) => void;
   onDetectBeats: () => void;
   onTrimSilenceVad: () => void;
   onAutoDuckAudio: () => void;
@@ -75,6 +86,24 @@ interface InspectorPanelProps {
   onAutoMatchShotColor: () => void;
   canMulticamSync: boolean;
   onMulticamSync: (mode: 'split' | 'active_speaker') => void;
+}
+
+function SpeedCurvePreview({ preset }: { preset: SpeedCurvePreset }) {
+  const nodes = SPEED_CURVE_PRESETS[preset] ?? SPEED_CURVE_PRESETS.normal;
+  const pts = nodes
+    .map((n, i) => {
+      const x = (n.u * 56 + 4).toFixed(1);
+      const normY = Math.min(1, Math.max(0, (n.speed - 0.2) / 3.2));
+      const y = (34 - normY * 28).toFixed(1);
+      return `${i === 0 ? 'M' : 'L'}${x},${y}`;
+    })
+    .join(' ');
+  return (
+    <svg width="64" height="38" viewBox="0 0 64 38" className="bezier-svg" aria-hidden="true">
+      <rect x="2" y="2" width="60" height="34" rx="4" fill="#0a0d14" stroke="#222b3c" />
+      <path d={pts} fill="none" stroke="#f59e0b" strokeWidth="2" />
+    </svg>
+  );
 }
 
 function BezierCurvePreview({ easing }: { easing: EasingKind }) {
@@ -122,10 +151,17 @@ export function InspectorPanel({
   onMaskChange,
   onChromaKeyChange,
   onBlendModeChange,
+  onAutoCutoutChange,
+  onFaceRetouchChange,
   onSpeedChange,
+  onSpeedCurveChange,
+  onFreezeFrame,
+  onAutoReframe,
   onReverseToggle,
   onAddTextClip,
   onUpdateTextStyle,
+  onJumpToTimeUs,
+  onTextBasedCut,
   onDetectBeats,
   onTrimSilenceVad,
   onAutoDuckAudio,
@@ -146,12 +182,13 @@ export function InspectorPanel({
 
   const isVisual = selectedTrackKind === 'video' || selectedTrackKind === 'overlay';
   const isText = selectedTrackKind === 'text';
+  const isSticker = selectedTrackKind === 'sticker';
   const isPip = selectedTrackKind === 'overlay';
 
   const localUs = selectedClip ? Math.max(0, playheadUs - selectedClip.startUs) : 0;
   const scale = selectedClip ? getClipPropAt(selectedClip, 'scale', localUs, isPip ? 0.34 : 1.0) : 1.0;
   const posX = selectedClip ? getClipPropAt(selectedClip, 'posX', localUs, isPip ? 0.56 : 0.0) : 0.0;
-  const posY = selectedClip ? getClipPropAt(selectedClip, 'posY', localUs, isPip ? -0.52 : (isText ? -0.68 : 0.0)) : 0.0;
+  const posY = selectedClip ? getClipPropAt(selectedClip, 'posY', localUs, isPip ? -0.52 : (isText ? -0.68 : (isSticker ? 0.35 : 0.0))) : 0.0;
   const rotation = selectedClip ? getClipPropAt(selectedClip, 'rotation', localUs, 0.0) : 0.0;
   const opacity = selectedClip ? getClipPropAt(selectedClip, 'opacity', localUs, 1.0) : 1.0;
 
@@ -161,6 +198,9 @@ export function InspectorPanel({
   const cg = selectedClip?.colorGrade ?? DEFAULT_COLOR_GRADE;
   const mask = selectedClip?.mask ?? DEFAULT_MASK;
   const ck = selectedClip?.chromaKey ?? DEFAULT_CHROMA_KEY;
+  const co = selectedClip?.autoCutout ?? DEFAULT_AUTO_CUTOUT;
+  const speedPreset = selectedClip?.speedCurvePreset ?? 'normal';
+  const transcriptClips = timeline.tracks.find((t) => t.kind === 'text')?.clips ?? [];
   const activeHsl = selectedClip?.hsl?.[hslChannel] ?? { hue: 0, sat: 0, lum: 0 };
   const lutIntensity =
     selectedClip?.effects.find((fx) => fx.type === 'lut')?.intensity ?? 0;
@@ -189,7 +229,7 @@ export function InspectorPanel({
         </button>
       </div>
 
-      {tab === 'transform' && (selectedClip && (isVisual || isText) ? (
+      {tab === 'transform' && (selectedClip && (isVisual || isText || isSticker) ? (
         <div className="inspector-section">
           <div className="section-title-row">
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -263,12 +303,42 @@ export function InspectorPanel({
                   onChange={(e) => onSpeedChange(parseFloat(e.target.value))}
                 />
               </div>
-              <button
-                className={`mini-btn ${selectedClip.reverse ? 'active' : ''}`}
-                onClick={onReverseToggle}
-              >
-                Reverse Playback: {selectedClip.reverse ? 'ON' : 'OFF'}
-              </button>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+                <button
+                  className={`mini-btn ${selectedClip.reverse ? 'active' : ''}`}
+                  onClick={onReverseToggle}
+                >
+                  Reverse: {selectedClip.reverse ? 'ON' : 'OFF'}
+                </button>
+                <button className="mini-btn" onClick={onFreezeFrame}>
+                  ❄ Freeze Frame
+                </button>
+                <button className="warm mini-btn" onClick={onAutoReframe}>
+                  🎯 AI Auto-Reframe 9:16
+                </button>
+              </div>
+              <div style={{ borderTop: '1px solid var(--panel-border)', paddingTop: 8 }}>
+                <div className="section-title-row">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <SpeedCurvePreview preset={speedPreset} />
+                    <div>
+                      <div style={{ fontSize: 11, color: 'var(--muted)' }}>Speed Ramp Curve</div>
+                      <select
+                        aria-label="Speed Curve Preset"
+                        value={speedPreset}
+                        onChange={(e) => onSpeedCurveChange(e.target.value as SpeedCurvePreset)}
+                      >
+                        <option value="normal">Normal (1x)</option>
+                        <option value="montage">Montage</option>
+                        <option value="hero">Hero</option>
+                        <option value="bullet">Bullet</option>
+                        <option value="jump_cut">Jump Cut</option>
+                        <option value="flash_in">Flash In</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              </div>
             </>
           )}
         </div>
@@ -363,6 +433,21 @@ export function InspectorPanel({
               onChange={(e) => onLutChange(parseFloat(e.target.value))}
               onPointerUp={onLutCommit}
               onKeyUp={onLutCommit}
+            />
+          </div>
+
+          <div className="slider-row">
+            <label>
+              <span>✨ AI Face Retouch (Smooth)</span>
+              <strong>{Math.round((selectedClip.faceRetouch ?? 0) * 100)}%</strong>
+            </label>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.02}
+              value={selectedClip.faceRetouch ?? 0}
+              onChange={(e) => onFaceRetouchChange(parseFloat(e.target.value))}
             />
           </div>
 
@@ -508,6 +593,48 @@ export function InspectorPanel({
               />
             </div>
           </div>
+
+          <div style={{ borderTop: '1px solid var(--panel-border)', paddingTop: 8, marginTop: 8 }}>
+            <div className="section-title-row">
+              <h3>✂ Auto Background Cutout (No Green Screen)</h3>
+              <button
+                className={`mini-btn ${co.enabled ? 'active' : ''}`}
+                onClick={() => onAutoCutoutChange({ enabled: !co.enabled })}
+              >
+                {co.enabled ? 'ON' : 'OFF'}
+              </button>
+            </div>
+            <div className="slider-row">
+              <label>
+                <span>Edge Softness</span>
+                <strong>{Math.round(co.softness * 100)}%</strong>
+              </label>
+              <input
+                type="range"
+                min={0.03}
+                max={0.35}
+                step={0.01}
+                value={co.softness}
+                disabled={!co.enabled}
+                onChange={(e) => onAutoCutoutChange({ softness: parseFloat(e.target.value) })}
+              />
+            </div>
+            <div className="slider-row">
+              <label>
+                <span>Outline Stroke</span>
+                <strong>{Math.round(co.outlineWidth * 1000)}px</strong>
+              </label>
+              <input
+                type="range"
+                min={0}
+                max={0.035}
+                step={0.002}
+                value={co.outlineWidth}
+                disabled={!co.enabled}
+                onChange={(e) => onAutoCutoutChange({ outlineWidth: parseFloat(e.target.value) })}
+              />
+            </div>
+          </div>
         </div>
       ) : (
         <div className="inspector-section">
@@ -642,6 +769,35 @@ export function InspectorPanel({
                 >
                   Pill Box
                 </button>
+              </div>
+            </div>
+          )}
+
+          {transcriptClips.length > 0 && (
+            <div style={{ borderTop: '1px solid var(--panel-border)', paddingTop: 8, marginTop: 8 }}>
+              <h3 style={{ marginBottom: 6 }}>📝 Text-Based Video Editing</h3>
+              <div className="transcript-list">
+                {transcriptClips.map((tc) => (
+                  <div key={tc.id} className="transcript-row">
+                    <button
+                      className="mini-btn"
+                      onClick={() => onJumpToTimeUs(tc.startUs)}
+                      title="Jump to spoken segment"
+                    >
+                      {(tc.startUs / 1_000_000).toFixed(2)}s
+                    </button>
+                    <span className="transcript-text" title={tc.textStyle?.text}>
+                      {tc.textStyle?.text || tc.id}
+                    </span>
+                    <button
+                      className="mini-btn"
+                      onClick={() => onTextBasedCut(tc.id)}
+                      title="Delete phrase & ripple-cut video segment"
+                    >
+                      ✕ Cut
+                    </button>
+                  </div>
+                ))}
               </div>
             </div>
           )}

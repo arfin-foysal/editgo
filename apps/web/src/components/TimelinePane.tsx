@@ -10,6 +10,7 @@ interface TimelinePaneProps {
   onSelectClip: (clipId: string) => void;
   onScrub: (ptsUs: number) => void;
   onSplit: () => void;
+  onFreezeFrame: () => void;
   onDuplicate: () => void;
   onDelete: () => void;
   onAddAdjustmentLut: () => void;
@@ -27,6 +28,7 @@ export function TimelinePane({
   onSelectClip,
   onScrub,
   onSplit,
+  onFreezeFrame,
   onDuplicate,
   onDelete,
   onAddAdjustmentLut,
@@ -90,6 +92,9 @@ export function TimelinePane({
         <div className="toolbar-group">
           <button onClick={onSplit} disabled={!selectedClipId && durationUs === 0} title="Split at Playhead (B)">
             ✂ Split (B)
+          </button>
+          <button onClick={onFreezeFrame} disabled={durationUs === 0} title="Insert 1.5s Freeze Frame at Playhead">
+            ❄ Freeze
           </button>
           <button onClick={onDuplicate} disabled={!selectedClipId} title="Duplicate Selected Clip">
             ⧉ Duplicate
@@ -232,7 +237,9 @@ export function TimelinePane({
                       <span className="clip-label">
                         {tr.kind === 'text' && clip.textStyle
                           ? `T: ${clip.textStyle.text}`
-                          : `${clip.id} (${(clip.durationUs / 1_000_000).toFixed(2)}s)`}
+                          : tr.kind === 'sticker' && clip.stickerStyle
+                            ? `${clip.stickerStyle.emoji} ${clip.stickerStyle.label}`
+                            : `${clip.freezePtsUs !== undefined ? '❄ ' : ''}${clip.id} (${(clip.durationUs / 1_000_000).toFixed(2)}s)`}
                       </span>
                       {kfDots.map((tUs) => (
                         <span

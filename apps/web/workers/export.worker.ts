@@ -296,11 +296,15 @@ self.onmessage = async (ev: MessageEvent<ExportWorkerRequest>) => {
             frame,
             lutIntensity: layerEval.lutIntensity,
             colorGrade: layerEval.colorGrade,
+            faceRetouch: layerEval.faceRetouch,
             hsl: layerEval.hsl,
             chromaKey: layerEval.chromaKey,
+            autoCutout: layerEval.autoCutout,
+            videoEffect: layerEval.videoEffect,
             mask: layerEval.mask,
             blendMode: layerEval.blendMode,
             glitchStrength: layerEval.transitionType === 'glitch' ? 1.0 : 0.0,
+            timeSec: ptsUs / 1_000_000,
             scale: layerEval.scale,
             posX: layerEval.posX,
             posY: layerEval.posY,
@@ -310,7 +314,7 @@ self.onmessage = async (ev: MessageEvent<ExportWorkerRequest>) => {
         }
       }
 
-      compositor.renderLayers(layers, evalState.textLayers);
+      compositor.renderLayers(layers, evalState.textLayers, evalState.stickerLayers, ptsUs / 1_000_000);
 
       const outFrame = new VideoFrame(offscreen, { timestamp: ptsUs });
       videoEncoder.encode(outFrame, { keyFrame: idx % 30 === 0 });

@@ -29,6 +29,9 @@
   - C++20 JSI HostObject (`EditGoJsiHostObject`), zero-alloc JNI packed `ByteBuffer` bridge (`editgo_jni.cpp`), and Objective-C++ bridge (`EditGoEngineBridge.mm`).
   - Android Media3 `Transformer` + `DecoderPool` (max 3 decoders) + zero-copy `GL_TEXTURE_EXTERNAL_OES` merged shader (`EditGoGlesRenderer.kt`), and iOS Metal `CVMetalTextureCache` (`EditGoMetalRenderer.swift`) + `AVFoundationExporter.swift` (`beginBackgroundTask` + `AVAudioSession` guard).
   - Responsive Portrait Mobile vs Tablet/iPad Landscape Studio layout (`computeStudioPaneLayout`) + Phase 0 timeline validator (`apps/mobile/test/mobile.test.mjs`).
+- [x] **CapCut-Class Studio Suite (`apps/web/` + `services/api/`):**
+  - Left 5-tab Studio Library (`Media | Templates | Effects | Stickers | SFX`) with **AI Quick Edit (1-Tap Viral)**, 4 Creator Templates, 5 GPU single-pass Screen Effects (`Light Leak`, `Retro VHS`, `Chromatic`, `Camera Shake`, `Bokeh Blur`), animated Stickers (`trk_stk1`), and copyright-safe 48kHz SFX/Music synthesis (`sfxLibrary.ts`).
+  - **Auto Background Cutout (No Green Screen + Outline Stroke)**, **AI Face Retouch**, **AI Auto-Reframe (9:16)**, **6-Point Speed Ramp Curves (`Montage`, `Hero`, `Bullet`, `Jump Cut`, `Flash In`)**, **Freeze Frame (`❄`)**, and **Text-Based Video Editing**.
 - [ ] **Next Targets:** Native NDK/Xcode device benchmarks & Golden Frame CI parity, plus production Postgres/Redis + GPU container deployment.
 
 ---

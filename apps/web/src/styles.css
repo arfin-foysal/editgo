@@ -875,3 +875,69 @@ button.mini-btn.active {
   color: var(--text);
   line-height: 1.4;
 }
+
+.bin-tabs {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 3px;
+  margin-bottom: 8px;
+}
+
+.bin-tabs .tab-btn {
+  padding: 4px 2px;
+  font-size: 10.5px;
+}
+
+.effect-card.selected-fx {
+  border-color: var(--accent);
+  background: #172338;
+}
+
+.sticker-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+}
+
+.sticker-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 10px 6px;
+  background: var(--panel-alt);
+  border: 1px solid var(--panel-border);
+  border-radius: 7px;
+  gap: 4px;
+}
+
+.clip-block.kind-sticker {
+  background: #521d46;
+  border-color: #ec4899;
+}
+
+.transcript-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 130px;
+  overflow-y: auto;
+}
+
+.transcript-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--panel-alt);
+  border: 1px solid var(--panel-border);
+  border-radius: 5px;
+  padding: 4px 6px;
+  font-size: 11px;
+}
+
+.transcript-text {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

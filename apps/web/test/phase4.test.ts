@@ -8,6 +8,12 @@ import {
   findAudioSyncOffsetUs,
   generateMulticamAnglePcm,
 } from '../src/multicamSync.ts';
+import { mixSfxIntoMasterPcm, synthesizeSfx48k } from '../src/sfxLibrary.ts';
+import {
+  createInitialTimeline,
+  evaluateTimelineAt,
+  SPEED_CURVE_PRESETS,
+} from '../src/timelineEngine.ts';
 
 test('computeColorMatchGrade moves dark cool target toward bright warm reference', () => {
   const darkCool = {
@@ -65,5 +71,66 @@ test('Multi-Cam Audio Sync detects 180ms offset via 48kHz cross-correlation and 
 
   const active = buildMulticamActiveSpeakerClips(angles, matches, 750_000);
   assert.ok(active.length >= 2, `Expected speaker switching cuts, got ${active.length}`);
+});
+
+test('CapCut SFX mixer limits peaks to -1.0 dBTP & Speed Ramp / Freeze / Sticker evaluate cleanly', () => {
+  const whoosh = synthesizeSfx48k('sfx_whoosh');
+  assert.equal(whoosh.sampleRate, 48000);
+  assert.ok(whoosh.durationUs >= 400_000);
+
+  const mixed = mixSfxIntoMasterPcm(whoosh, whoosh, 0, 1.0);
+  let peak = 0;
+  for (let i = 0; i < mixed.left.length; i++) {
+    peak = Math.max(peak, Math.abs(mixed.left[i]));
+  }
+  assert.ok(peak <= 0.892, `True-Peak Limiter exceeded -1.0 dBTP: ${peak}`);
+
+  const doc = createInitialTimeline();
+  doc.tracks[0].clips.push({
+    id: 'clip_ramp',
+    assetId: 'a1',
+    startUs: 0,
+    durationUs: 2_000_000,
+    sourceInUs: 0,
+    sourceOutUs: 4_000_000,
+    speed: 1,
+    speedCurvePreset: 'montage',
+    speedCurve: SPEED_CURVE_PRESETS.montage,
+    effects: [],
+    keyframes: {},
+  });
+  doc.tracks[0].clips.push({
+    id: 'clip_freeze',
+    assetId: 'a1',
+    startUs: 2_000_000,
+    durationUs: 1_500_000,
+    sourceInUs: 1_234_567,
+    sourceOutUs: 2_734_567,
+    freezePtsUs: 1_234_567,
+    speed: 1,
+    effects: [],
+    keyframes: {},
+  });
+  const stkTrk = doc.tracks.find((t) => t.kind === 'sticker')!;
+  stkTrk.clips.push({
+    id: 'stk_1',
+    assetId: '',
+    startUs: 500_000,
+    durationUs: 1_000_000,
+    sourceInUs: 0,
+    sourceOutUs: 1_000_000,
+    speed: 1,
+    stickerStyle: { emoji: '🔥', label: 'TRENDING', size: 120 },
+    effects: [],
+    keyframes: {},
+  });
+
+  const evalMid = evaluateTimelineAt(doc, 1_000_000);
+  assert.equal(evalMid.stickerLayers.length, 1);
+  assert.equal(evalMid.stickerLayers[0].style.emoji, '🔥');
+  assert.ok(evalMid.visualLayers[0].sourcePtsUs > 1_000_000); // Montage starts fast
+
+  const evalFreeze = evaluateTimelineAt(doc, 2_800_000);
+  assert.equal(evalFreeze.visualLayers[0].sourcePtsUs, 1_234_567);
 });
 

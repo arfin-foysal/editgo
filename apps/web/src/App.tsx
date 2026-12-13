@@ -54,22 +54,33 @@ import {
 } from './opfsStore';
 import { ScrubDecoderPool } from './scrubDecoder';
 import {
+  CREATOR_TEMPLATE_CARDS,
+  mixSfxIntoMasterPcm,
+  synthesizeSfx48k,
+  type SfxPresetItem,
+} from './sfxLibrary';
+import {
   ASPECT_DIMENSIONS,
   createEmptyHsl,
+  DEFAULT_AUTO_CUTOUT,
   DEFAULT_CHROMA_KEY,
   DEFAULT_COLOR_GRADE,
   DEFAULT_MASK,
+  DEFAULT_VIDEO_EFFECT,
   evaluateTimelineAt,
   findClipInTimeline,
   getTimelineDurationUs,
   repackMagneticTrack,
   setClipScalarProp,
+  SPEED_CURVE_PRESETS,
   toggleClipKeyframeAt,
   WebTimelineSession,
   type AspectPreset,
   type EasingKind,
+  type SpeedCurvePreset,
   type TimelineDoc,
   type TransitionKind,
+  type VideoEffectKind,
 } from './timelineEngine';
 import { WasmCoreBridge } from './wasmEngine';
 
@@ -279,7 +290,7 @@ export default function App() {
       const tDecodeStart = performance.now();
       const snap = sessionRef.current.snapshot();
       const evalState = evaluateTimelineAt(snap, targetPtsUs);
-      if (evalState.visualLayers.length === 0 && evalState.textLayers.length === 0) return;
+      if (evalState.visualLayers.length === 0 && evalState.textLayers.length === 0 && evalState.stickerLayers.length === 0) return;
 
       const decodedPairs = await Promise.all(
         evalState.visualLayers.map(async (layerEval) => {
@@ -310,11 +321,15 @@ export default function App() {
           frame: pair.frame,
           lutIntensity: pair.layerEval.lutIntensity,
           colorGrade: pair.layerEval.colorGrade,
+          faceRetouch: pair.layerEval.faceRetouch,
           hsl: pair.layerEval.hsl,
           chromaKey: pair.layerEval.chromaKey,
+          autoCutout: pair.layerEval.autoCutout,
+          videoEffect: pair.layerEval.videoEffect,
           mask: pair.layerEval.mask,
           blendMode: pair.layerEval.blendMode,
           glitchStrength: pair.layerEval.transitionType === 'glitch' ? 1.0 : 0.0,
+          timeSec: targetPtsUs / 1_000_000,
           scale: pair.layerEval.scale,
           posX: pair.layerEval.posX,
           posY: pair.layerEval.posY,
@@ -328,7 +343,7 @@ export default function App() {
         audioEngineRef.current.setGain(evalState.audioVolume);
       }
 
-      if (layers.length === 0 && evalState.textLayers.length === 0) return;
+      if (layers.length === 0 && evalState.textLayers.length === 0 && evalState.stickerLayers.length === 0) return;
       if (scopesOnRef.current && scopeAnalyzerRef.current && layers.length > 0) {
         const primary = layers[0];
         try {
@@ -346,7 +361,12 @@ export default function App() {
           // Scope render skipped if frame clone unsupported
         }
       }
-      const gpuMs = comp.renderLayers(layers, evalState.textLayers);
+      const gpuMs = comp.renderLayers(
+        layers,
+        evalState.textLayers,
+        evalState.stickerLayers,
+        targetPtsUs / 1_000_000,
+      );
 
       const avSyncOffsetMs =
         masterClockPtsUs !== undefined
@@ -796,6 +816,7 @@ export default function App() {
           { id: 'trk_pip1', kind: 'overlay', isMagnetic: false, clips: [] },
           { id: 'trk_adj1', kind: 'adjustment', isMagnetic: false, clips: [] },
           { id: 'trk_txt1', kind: 'text', isMagnetic: false, clips: [] },
+          { id: 'trk_stk1', kind: 'sticker', isMagnetic: false, clips: [] },
           { id: 'trk_aud1', kind: 'audio', isMagnetic: false, clips: [] },
         ],
         beatMarkersUs: [],
@@ -1641,6 +1662,327 @@ export default function App() {
     }
   };
 
+  // --- CapCut Studio Features: Templates, AI Quick Edit, VFX, Stickers, SFX, Freeze, Auto-Reframe, Text-Based Edit ---
+
+  const handleApplyTemplate = (templateId: string) => {
+    const tpl = CREATOR_TEMPLATE_CARDS.find((t) => t.id === templateId);
+    if (!tpl) return;
+    const dims = ASPECT_DIMENSIONS[tpl.aspect];
+    setAspectPreset(tpl.aspect);
+    const pcm = audioPcmRef.current;
+
+    sessionRef.current.applyEdit((draft) => {
+      draft.canvas.width = dims.width;
+      draft.canvas.height = dims.height;
+      const mainTrack = draft.tracks.find((t) => t.kind === 'video');
+      if (mainTrack) {
+        for (const c of mainTrack.clips) {
+          c.speedCurvePreset = tpl.speedCurvePreset;
+          c.speedCurve = SPEED_CURVE_PRESETS[tpl.speedCurvePreset];
+          c.videoEffect = { type: tpl.videoEffect, intensity: 0.55 };
+          const lutFx = c.effects.find((f) => f.type === 'lut');
+          if (lutFx) lutFx.intensity = tpl.lutIntensity;
+          else c.effects.push({ type: 'lut', id: 'warm_cinema_01', intensity: tpl.lutIntensity });
+          if (tpl.aspect === '9:16') {
+            setClipScalarProp(c, 'scale', 1.45);
+          }
+        }
+      }
+      if (pcm) {
+        draft.beatMarkersUs = detectAudioBeatsUs(pcm, 350);
+        const segs = generateTimedCaptionsFromAudio(pcm);
+        let txtTrack = draft.tracks.find((t) => t.kind === 'text');
+        if (!txtTrack) {
+          txtTrack = { id: 'trk_txt1', kind: 'text', isMagnetic: false, clips: [] };
+          draft.tracks.push(txtTrack);
+        }
+        txtTrack.clips = segs.map((s, i) => ({
+          id: `cap_${i + 1}`,
+          assetId: '',
+          startUs: s.startUs,
+          durationUs: s.durationUs,
+          sourceInUs: 0,
+          sourceOutUs: s.durationUs,
+          speed: 1,
+          effects: [],
+          textStyle: {
+            text: s.text,
+            fontSize: 52,
+            color: '#fde047',
+            strokeColor: '#000000',
+            pillBg: 'rgba(15, 23, 42, 0.85)',
+          },
+          keyframes: { posY: [{ timeUs: 0, value: -0.68 }] },
+        }));
+      }
+    });
+    syncUiFromSession(true);
+    scheduleScrub(playheadRef.current);
+    setStatusNote(`Applied template "${tpl.title}" (${tpl.aspect}, ${tpl.speedCurvePreset} ramp).`);
+  };
+
+  const handleAiQuickEdit = () => {
+    handleApplyTemplate('tpl_viral_reels');
+    if (audioPcmRef.current) {
+      const kfs = generateAudioDuckingKeyframes(audioPcmRef.current, 0.3, 180_000);
+      sessionRef.current.applyEdit((draft) => {
+        const aud = draft.tracks.find((t) => t.kind === 'audio');
+        if (aud?.clips[0]) {
+          aud.clips[0].keyframes.volume = kfs.map((k) => ({
+            timeUs: k.timeUs,
+            value: k.value,
+            easing: { type: 'ease_in_out' },
+          }));
+        }
+      });
+      syncUiFromSession(false);
+    }
+    setStatusNote('⚡ AI Quick Edit complete: 9:16 Reels + Warm Cinema + Light Leak + Beat Sync + Captions + Ducking.');
+  };
+
+  const handleApplyVideoEffect = (effect: VideoEffectKind, intensity: number) => {
+    const snap = sessionRef.current.snapshot();
+    const targetId = selectedClipId ?? snap.tracks[0]?.clips[0]?.id;
+    if (!targetId) return;
+    sessionRef.current.applyEdit((draft) => {
+      const found = findClipInTimeline(draft, targetId);
+      if (found) {
+        found.clip.videoEffect = { type: effect, intensity };
+      }
+    });
+    syncUiFromSession(false);
+    scheduleScrub(playheadRef.current);
+    setStatusNote(`Applied GPU Effect "${effect}" (${Math.round(intensity * 100)}%) to ${targetId}.`);
+  };
+
+  const handleAddSticker = (emoji: string, label: string) => {
+    const atUs = playheadRef.current;
+    const durUs = 1_800_000;
+    let createdId = '';
+    sessionRef.current.applyEdit((draft) => {
+      let stkTrack = draft.tracks.find((t) => t.kind === 'sticker');
+      if (!stkTrack) {
+        stkTrack = { id: 'trk_stk1', kind: 'sticker', isMagnetic: false, clips: [] };
+        const audIdx = draft.tracks.findIndex((t) => t.kind === 'audio');
+        if (audIdx >= 0) draft.tracks.splice(audIdx, 0, stkTrack);
+        else draft.tracks.push(stkTrack);
+      }
+      createdId = `stk_${stkTrack.clips.length + 1}`;
+      stkTrack.clips.push({
+        id: createdId,
+        assetId: '',
+        startUs: atUs,
+        durationUs: durUs,
+        sourceInUs: 0,
+        sourceOutUs: durUs,
+        speed: 1,
+        effects: [],
+        stickerStyle: { emoji, label, size: 120 },
+        keyframes: {
+          scale: [{ timeUs: 0, value: 0.45 }],
+          posX: [{ timeUs: 0, value: 0.0 }],
+          posY: [{ timeUs: 0, value: 0.35 }],
+        },
+      });
+    });
+    if (createdId) setSelectedClipId(createdId);
+    syncUiFromSession(true);
+    scheduleScrub(atUs);
+    setStatusNote(`Added animated sticker ${emoji} ${label} at ${(atUs / 1_000_000).toFixed(2)}s.`);
+  };
+
+  const handleAddSfx = async (sfxId: SfxPresetItem['id'], title: string) => {
+    const atUs = playheadRef.current;
+    const sfxPcm = synthesizeSfx48k(sfxId);
+    const mixed = mixSfxIntoMasterPcm(audioPcmRef.current, sfxPcm, atUs, 0.85);
+    audioPcmRef.current = mixed;
+    await audioEngineRef.current.init();
+    audioEngineRef.current.loadPcm(mixed);
+    setWaveformPeaks(computeWaveformPeaks(mixed));
+
+    sessionRef.current.applyEdit((draft) => {
+      draft.assets[`asset_${sfxId}`] = {
+        type: 'audio',
+        sourceUri: `audio/${sfxId}_48k.pcm`,
+        sha256: sfxId,
+        durationUs: sfxPcm.durationUs,
+        width: 0,
+        height: 0,
+        rotationDeg: 0,
+        isVfr: false,
+        colorTransfer: 'none',
+      };
+      const aud = draft.tracks.find((t) => t.kind === 'audio');
+      if (aud) {
+        aud.clips.push({
+          id: `sfx_${Date.now() % 10000}`,
+          assetId: `asset_${sfxId}`,
+          startUs: atUs,
+          durationUs: sfxPcm.durationUs,
+          sourceInUs: 0,
+          sourceOutUs: sfxPcm.durationUs,
+          speed: 1,
+          effects: [],
+          keyframes: {},
+        });
+      }
+    });
+    syncUiFromSession(true);
+    setStatusNote(`Mixed copyright-safe "${title}" onto 48kHz audio bus at ${(atUs / 1_000_000).toFixed(2)}s.`);
+  };
+
+  const handleSpeedCurveChange = (preset: SpeedCurvePreset) => {
+    const snap = sessionRef.current.snapshot();
+    const targetId = selectedClipId ?? snap.tracks[0]?.clips[0]?.id;
+    if (!targetId) return;
+    sessionRef.current.applyEdit((draft) => {
+      const found = findClipInTimeline(draft, targetId);
+      if (found) {
+        found.clip.speedCurvePreset = preset;
+        found.clip.speedCurve = SPEED_CURVE_PRESETS[preset];
+      }
+    });
+    syncUiFromSession(false);
+    scheduleScrub(playheadRef.current);
+    setStatusNote(`Applied "${preset}" 6-point Speed Ramp Curve to ${targetId}.`);
+  };
+
+  const handleFreezeFrame = () => {
+    const atUs = playheadRef.current;
+    const snap = sessionRef.current.snapshot();
+    const mainTrack = snap.tracks.find((t) => t.kind === 'video');
+    if (!mainTrack) return;
+    const target =
+      mainTrack.clips.find((c) => atUs >= c.startUs && atUs < c.startUs + c.durationUs) ??
+      mainTrack.clips[0];
+    if (!target) return;
+
+    const freezeDurUs = 1_500_000;
+    const localUs = Math.max(0, Math.min(target.durationUs, atUs - target.startUs));
+    const evalState = evaluateTimelineAt(snap, atUs);
+    const matchedEval = evalState.visualLayers.find((l) => l.clip.id === target.id);
+    const freezeSrcUs = matchedEval?.sourcePtsUs ?? target.sourceInUs + localUs;
+
+    sessionRef.current.applyEdit((draft) => {
+      const tr = draft.tracks.find((t) => t.kind === 'video');
+      if (!tr) return;
+      const idx = tr.clips.findIndex((c) => c.id === target.id);
+      if (idx === -1) return;
+      const clip = tr.clips[idx];
+      const leftDur = Math.max(200_000, localUs);
+      const rightDur = Math.max(200_000, clip.durationUs - localUs);
+      const splitSrc = clip.sourceInUs + Math.round(leftDur * (clip.speed || 1));
+
+      const leftPart = {
+        ...structuredClone(clip),
+        durationUs: leftDur,
+        sourceOutUs: splitSrc,
+      };
+      const freezeClip = {
+        ...structuredClone(clip),
+        id: `${clip.id}_freeze`,
+        startUs: clip.startUs + leftDur,
+        durationUs: freezeDurUs,
+        sourceInUs: freezeSrcUs,
+        sourceOutUs: freezeSrcUs + freezeDurUs,
+        freezePtsUs: freezeSrcUs,
+      };
+      const rightPart = {
+        ...structuredClone(clip),
+        id: `${clip.id}_after`,
+        startUs: clip.startUs + leftDur + freezeDurUs,
+        durationUs: rightDur,
+        sourceInUs: splitSrc,
+      };
+
+      tr.clips.splice(idx, 1, leftPart, freezeClip, rightPart);
+      repackMagneticTrack(tr);
+    });
+    syncUiFromSession(true);
+    scheduleScrub(atUs);
+    setStatusNote(`Inserted 1.50s Freeze Frame at ${(atUs / 1_000_000).toFixed(2)}s.`);
+  };
+
+  const handleAutoReframe = async () => {
+    const dims = ASPECT_DIMENSIONS['9:16'];
+    setAspectPreset('9:16');
+    const snap = sessionRef.current.snapshot();
+    const targetId = selectedClipId ?? snap.tracks[0]?.clips[0]?.id;
+
+    // Gentle framing zoom so 16:9 fills 9:16 canvas cleanly
+    sessionRef.current.applyEdit((draft) => {
+      draft.canvas.width = dims.width;
+      draft.canvas.height = dims.height;
+      if (targetId) {
+        const found = findClipInTimeline(draft, targetId);
+        if (found) {
+          setClipScalarProp(found.clip, 'scale', 1.78);
+          setClipScalarProp(found.clip, 'posX', 0.0);
+          setClipScalarProp(found.clip, 'posY', 0.0);
+        }
+      }
+    });
+    syncUiFromSession(true);
+    scheduleScrub(playheadRef.current);
+    setStatusNote('🎯 AI Auto-Reframe converted canvas to 9:16 Vertical (1.78x subject fill).');
+  };
+
+  const handleTextBasedCut = (captionClipId: string) => {
+    const snap = sessionRef.current.snapshot();
+    const txtTrack = snap.tracks.find((t) => t.kind === 'text');
+    const cap = txtTrack?.clips.find((c) => c.id === captionClipId);
+    if (!cap) return;
+    const cutStart = cap.startUs;
+    const cutEnd = cap.startUs + cap.durationUs;
+    const cutDur = cap.durationUs;
+
+    sessionRef.current.applyEdit((draft) => {
+      // Remove caption and shift later captions earlier
+      const tt = draft.tracks.find((t) => t.kind === 'text');
+      if (tt) {
+        tt.clips = tt.clips
+          .filter((c) => c.id !== captionClipId)
+          .map((c) => (c.startUs >= cutEnd ? { ...c, startUs: c.startUs - cutDur } : c));
+      }
+      // Trim matching spoken time window out of main video track
+      const vt = draft.tracks.find((t) => t.kind === 'video');
+      if (vt) {
+        const nextClips = [];
+        for (const c of vt.clips) {
+          const cEnd = c.startUs + c.durationUs;
+          if (cEnd <= cutStart || c.startUs >= cutEnd) {
+            nextClips.push(c);
+          } else {
+            if (cutStart - c.startUs >= 150_000) {
+              const dL = cutStart - c.startUs;
+              nextClips.push({
+                ...structuredClone(c),
+                id: `${c.id}_tl`,
+                durationUs: dL,
+                sourceOutUs: c.sourceInUs + Math.round(dL * (c.speed || 1)),
+              });
+            }
+            if (cEnd - cutEnd >= 150_000) {
+              const dR = cEnd - cutEnd;
+              const skipSrc = Math.round((cutEnd - c.startUs) * (c.speed || 1));
+              nextClips.push({
+                ...structuredClone(c),
+                id: `${c.id}_tr`,
+                durationUs: dR,
+                sourceInUs: c.sourceInUs + skipSrc,
+              });
+            }
+          }
+        }
+        vt.clips = nextClips;
+        repackMagneticTrack(vt);
+      }
+    });
+    syncUiFromSession(true);
+    scheduleScrub(Math.min(cutStart, getTimelineDurationUs(sessionRef.current.snapshot())));
+    setStatusNote(`📝 Text-Based Edit cut "${cap.textStyle?.text || captionClipId}" and rippled timeline.`);
+  };
+
   const handleRunBenchmark = async () => {
     const firstClip = timeline.tracks[0]?.clips[0];
     const mainTrack = firstClip ? assetTracksRef.current.get(firstClip.assetId) : null;
@@ -1883,10 +2225,20 @@ export default function App() {
           assets={mediaBin}
           busyMessage={busyMessage}
           webcodecsOk={Boolean(caps?.webcodecs)}
+          hasClips={hasDecodeReadyClips}
+          activeEffect={selectedFound?.clip.videoEffect?.type ?? DEFAULT_VIDEO_EFFECT.type}
+          activeEffectIntensity={
+            selectedFound?.clip.videoEffect?.intensity ?? DEFAULT_VIDEO_EFFECT.intensity
+          }
           onGenerateBundle={handleGenerateMultiTrackBundle}
           onImportFiles={(files) => void handleImportFiles(files)}
           onRelinkFiles={(files) => void handleRelinkFiles(files)}
           onAppendToTrack={handleAppendFromBin}
+          onAiQuickEdit={handleAiQuickEdit}
+          onApplyTemplate={handleApplyTemplate}
+          onApplyVideoEffect={handleApplyVideoEffect}
+          onAddSticker={handleAddSticker}
+          onAddSfx={(sfxId, title) => void handleAddSfx(sfxId, title)}
         />
 
         <PreviewMonitor
@@ -2063,6 +2415,29 @@ export default function App() {
             syncUiFromSession(true);
             scheduleScrub(playheadRef.current);
           }}
+          onAutoCutoutChange={(patch) => {
+            if (!selectedFound) return;
+            sessionRef.current.applyEdit((draft) => {
+              const found = findClipInTimeline(draft, selectedFound.clip.id);
+              if (found) {
+                found.clip.autoCutout = {
+                  ...(found.clip.autoCutout ?? DEFAULT_AUTO_CUTOUT),
+                  ...patch,
+                };
+              }
+            });
+            syncUiFromSession(false);
+            scheduleScrub(playheadRef.current);
+          }}
+          onFaceRetouchChange={(val) => {
+            if (!selectedFound) return;
+            sessionRef.current.applyEdit((draft) => {
+              const found = findClipInTimeline(draft, selectedFound.clip.id);
+              if (found) found.clip.faceRetouch = val;
+            });
+            syncUiFromSession(false);
+            scheduleScrub(playheadRef.current);
+          }}
           onSpeedChange={(speed) => {
             if (!selectedFound) return;
             sessionRef.current.applyEdit((draft) => {
@@ -2072,6 +2447,9 @@ export default function App() {
             syncUiFromSession(true);
             scheduleScrub(playheadRef.current);
           }}
+          onSpeedCurveChange={handleSpeedCurveChange}
+          onFreezeFrame={handleFreezeFrame}
+          onAutoReframe={() => void handleAutoReframe()}
           onReverseToggle={() => {
             if (!selectedFound) return;
             sessionRef.current.applyEdit((draft) => {
@@ -2093,6 +2471,11 @@ export default function App() {
             syncUiFromSession(true);
             scheduleScrub(playheadRef.current);
           }}
+          onJumpToTimeUs={(tUs) => {
+            setIsPlaying(false);
+            scheduleScrub(tUs);
+          }}
+          onTextBasedCut={handleTextBasedCut}
           onDetectBeats={handleDetectBeats}
           onTrimSilenceVad={handleTrimSilenceVad}
           onAutoDuckAudio={handleAutoDuckAudio}
@@ -2122,6 +2505,7 @@ export default function App() {
           scheduleScrub(ptsUs);
         }}
         onSplit={handleSplitAtPlayhead}
+        onFreezeFrame={handleFreezeFrame}
         onDuplicate={handleDuplicateSelected}
         onDelete={handleDeleteSelected}
         onAddAdjustmentLut={handleAddAdjustmentLut}
