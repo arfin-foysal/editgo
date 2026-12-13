@@ -1,3 +1,12 @@
+export interface ReviewMarker {
+  id: string;
+  timeUs: number;
+  author?: string;
+  comment: string;
+  resolved?: boolean;
+  createdAt?: string;
+}
+
 export const TRACK_KINDS: readonly string[];
 export const ASSET_TYPES: readonly string[];
 export const EASING_TYPES: readonly string[];

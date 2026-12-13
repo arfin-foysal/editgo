@@ -91,3 +91,26 @@ EDITGO_TEST("DSL: rolls back entire batch if any command fails validation") {
     EXPECT_EQ(session.snapshot()->revision, int64_t{1});
     EXPECT_EQ(session.snapshot()->tracks[0].clips[0].effects.size(), size_t{0});
 }
+
+EDITGO_TEST("DSL: executes Phase 4 apply_color_grade and add_review_marker atomically") {
+    TimelineSession session(makeSampleTimeline());
+    const std::string dslJson = R"({
+      "transactionId": "tx_p4_color",
+      "summary": "Match shot color and log client review note",
+      "commands": [
+        { "op": "apply_color_grade", "clipId": "clip_01", "exposure": 0.18, "contrast": 1.12, "temperature": 0.25 },
+        { "op": "add_review_marker", "id": "rev_99", "timeUs": 1200000, "author": "Director", "comment": "Approved grade" }
+      ]
+    })";
+
+    const DslExecutionResult res = executeDslBatchJson(session, dslJson);
+    EXPECT_TRUE(res.ok);
+    EXPECT_EQ(res.executedCommandCount, size_t{2});
+    EXPECT_NEAR(session.snapshot()->tracks[0].clips[0].colorGrade.exposure, 0.18, 1e-6);
+    EXPECT_EQ(session.snapshot()->reviewMarkers.size(), size_t{1});
+    EXPECT_EQ(session.snapshot()->reviewMarkers[0].id, "rev_99");
+
+    EXPECT_TRUE(session.undo());
+    EXPECT_EQ(session.snapshot()->reviewMarkers.size(), size_t{0});
+    EXPECT_FALSE(session.snapshot()->tracks[0].clips[0].colorGrade.hasCustomValues);
+}

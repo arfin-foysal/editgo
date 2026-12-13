@@ -63,6 +63,24 @@ struct Effect {
     double intensity = 1.0;
 };
 
+struct ColorGrade {
+    double exposure = 0.0;
+    double contrast = 1.0;
+    double temperature = 0.0;
+    double saturation = 1.0;
+    double vignette = 0.0;
+    bool hasCustomValues = false;
+};
+
+struct ReviewMarker {
+    std::string id;
+    Us timeUs = 0;
+    std::string author;
+    std::string comment;
+    bool resolved = false;
+    std::string createdAt;
+};
+
 struct Clip {
     std::string id;
     std::string assetId;
@@ -74,6 +92,7 @@ struct Clip {
     bool preservePitch = true;
     bool reverse = false;
     std::string linkedClipId;
+    ColorGrade colorGrade{};
     std::vector<Effect> effects;
     std::map<AnimatableProperty, std::vector<Keyframe>> keyframes;
 };
@@ -133,6 +152,7 @@ struct Timeline {
     Canvas canvas{};
     std::unordered_map<std::string, Asset> assets;
     std::vector<Track> tracks;
+    std::vector<ReviewMarker> reviewMarkers;
 
     [[nodiscard]] Us durationUs() const noexcept;
     [[nodiscard]] Track* findTrack(const std::string& trackId) noexcept;

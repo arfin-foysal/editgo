@@ -277,6 +277,63 @@ bool validateGenerateCaptions(const core::Timeline& tl, const JsonValue& cmd, st
     return true;
 }
 
+bool applyColorGrade(core::Timeline& tl, const JsonValue& cmd, std::string& err) {
+    const auto* clipIdVal = cmd.find("clipId");
+    if (!clipIdVal || !clipIdVal->isString()) {
+        err = "apply_color_grade requires string 'clipId'";
+        return false;
+    }
+    core::Clip* clip = tl.findClip(clipIdVal->asString());
+    if (!clip) {
+        err = "apply_color_grade: clip not found: " + clipIdVal->asString();
+        return false;
+    }
+    clip->colorGrade.hasCustomValues = true;
+    if (const auto* v = cmd.find("exposure"); v && v->isNumber()) {
+        clip->colorGrade.exposure = std::clamp(v->asDouble(0.0), -1.0, 1.0);
+    }
+    if (const auto* v = cmd.find("contrast"); v && v->isNumber()) {
+        clip->colorGrade.contrast = std::clamp(v->asDouble(1.0), 0.5, 1.5);
+    }
+    if (const auto* v = cmd.find("temperature"); v && v->isNumber()) {
+        clip->colorGrade.temperature = std::clamp(v->asDouble(0.0), -1.0, 1.0);
+    }
+    if (const auto* v = cmd.find("saturation"); v && v->isNumber()) {
+        clip->colorGrade.saturation = std::clamp(v->asDouble(1.0), 0.0, 2.0);
+    }
+    if (const auto* v = cmd.find("vignette"); v && v->isNumber()) {
+        clip->colorGrade.vignette = std::clamp(v->asDouble(0.0), 0.0, 1.0);
+    }
+    return true;
+}
+
+bool applyAddReviewMarker(core::Timeline& tl, const JsonValue& cmd, std::string& err) {
+    const auto* commentVal = cmd.find("comment");
+    if (!commentVal || !commentVal->isString() || commentVal->asString().empty()) {
+        err = "add_review_marker requires non-empty 'comment'";
+        return false;
+    }
+    core::ReviewMarker rm;
+    if (const auto* idVal = cmd.find("id"); idVal && idVal->isString() && !idVal->asString().empty()) {
+        rm.id = idVal->asString();
+    } else {
+        rm.id = "rev_" + std::to_string(tl.reviewMarkers.size() + 1);
+    }
+    if (const auto* tVal = cmd.find("timeUs"); tVal && tVal->isNumber()) {
+        if (tVal->asInt64() < 0) {
+            err = "add_review_marker: timeUs must be >= 0";
+            return false;
+        }
+        rm.timeUs = tVal->asInt64();
+    }
+    if (const auto* aVal = cmd.find("author"); aVal && aVal->isString()) {
+        rm.author = aVal->asString();
+    }
+    rm.comment = commentVal->asString();
+    tl.reviewMarkers.push_back(std::move(rm));
+    return true;
+}
+
 }  // namespace
 
 DslExecutionResult executeDslBatchJson(core::TimelineSession& session, const std::string& dslJson) {
@@ -340,6 +397,10 @@ DslExecutionResult executeDslBatchJson(core::TimelineSession& session, const std
                     ok = validateDetectAndTrimSilence(working, cmd, execError);
                 } else if (op == "generate_captions") {
                     ok = validateGenerateCaptions(working, cmd, execError);
+                } else if (op == "apply_color_grade") {
+                    ok = applyColorGrade(working, cmd, execError);
+                } else if (op == "add_review_marker") {
+                    ok = applyAddReviewMarker(working, cmd, execError);
                 } else {
                     execError = "Unknown DSL op: " + op;
                     ok = false;

@@ -92,7 +92,32 @@ test('validateDslBatch validates AI Copilot command payload', () => {
       { op: 'detect_and_trim_silence', trackId: 'trk_main' },
       { op: 'add_adjustment_layer', startUs: 0, durationUs: 'timeline_end', lutId: 'warm_cinema_01' },
       { op: 'generate_captions', sourceTrackId: 'trk_main', language: 'en' },
+      { op: 'apply_color_grade', clipId: 'clip_01', exposure: 0.15, contrast: 1.08 },
+      { op: 'add_review_marker', timeUs: 1500000, author: 'Client', comment: 'Warm up skin tones' },
     ],
   };
   assert.deepEqual(validateDslBatch(batch), { ok: true });
+});
+
+test('validateTimeline validates Phase 4 reviewMarkers and rejects float timeUs', () => {
+  const validDoc = {
+    schemaVersion: '1.0.0',
+    projectId: 'proj_rev',
+    revision: 2,
+    canvas: { width: 1920, height: 1080, fps: 60 },
+    assets: {},
+    tracks: [],
+    reviewMarkers: [
+      { id: 'rev_1', timeUs: 2400000, author: 'Producer', comment: 'Tighten cut here', resolved: false },
+    ],
+  };
+  assert.deepEqual(validateTimeline(validDoc), { ok: true });
+
+  const badDoc = {
+    ...validDoc,
+    reviewMarkers: [{ id: 'rev_2', timeUs: 2.4, comment: 'Bad float timestamp' }],
+  };
+  const res = validateTimeline(badDoc);
+  assert.equal(res.ok, false);
+  assert.match(res.errors[0], /reviewMarkers\[0\]\.timeUs/);
 });

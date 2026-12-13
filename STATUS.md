@@ -1,6 +1,6 @@
 # EditGo — Project Status & Engineering Log
 
-**Current Phase:** Phase 3 — Cloud Sync, Credits, AI Copilot & `.editgo` Backend Implemented & Verified (Mobile `apps/mobile/` Pending)
+**Current Phase:** Phase 4 — Pro Color Scopes, Shot-to-Shot Color Match, Multi-Cam Audio Sync & Client Review Mode Implemented (Mobile `apps/mobile/` Pending)
 **Last Updated:** 2026-12-13
 
 ---
@@ -10,11 +10,22 @@
 - [ARCHITECTURE.md](./ARCHITECTURE.md) (v1.2) — Complete
 - [AGENTS.md](./AGENTS.md) — Workspace rules configured
 - `.agents/skills/` — Development skills configured (`editgo-phase0-poc`, `editgo-schema-and-dsl`, `editgo-render-pipeline`)
-- `engine/` — **C++20 Core Engine + Serialization + DSL + C ABI + Emscripten WASM (`editgo_core.wasm`, `81.57 kB` gzipped) + 10 Host Tests Passing**
-- `packages/schema/`, `packages/ai-client/` — **@editgo/schema (4 Tests) + @editgo/ai-client Shared SDK Passing**
-- `services/api/`, `services/gpu-workers/` — **Phase 3 Cloud Sync API (`409` Revision Conflict Guard, Auth/Account Delete, Idempotent Credits + Auto-Refund, SHA-256 Cache, AI Copilot DSL, Whisper BN/EN, Templates) + 3 API Integration Tests Passing**
-- `apps/web/` — **Phase 0–3 PC Web Pro Studio Verified in Chrome (`http://127.0.0.1:5173/` + `/v1` API proxy to `:8787`)**
+- `engine/` — **C++20 Core Engine + Serialization (`colorGrade`, `reviewMarkers`) + DSL (`apply_color_grade`, `add_review_marker`) + C ABI + Emscripten WASM (`editgo_core.wasm`, `81.57 kB` gzipped)** *(Note: host C++ test & WASM rebuild pending local `g++`/`emcc`)*
+- `packages/schema/`, `packages/ai-client/` — **@editgo/schema (5 Tests) + @editgo/ai-client Shared SDK Passing**
+- `services/api/`, `services/gpu-workers/` — **Phase 3–4 Cloud Sync, Credits, AI Copilot DSL & Client Review API (4 API Integration Tests Passing)**
+- `apps/web/` — **Phase 0–4 PC Web Pro Studio (`tsc --noEmit && vite build` + Phase 4 DSP/Color tests passing)**
 - `apps/mobile/` — Pending Mobile (React Native + Android Media3/GLES + iOS AVFoundation/Metal)
+
+---
+
+## Phase 4 Progress (Pro Filmmaker & Agency Expansion)
+- [x] **Zero-Copy GPU Pro Color Scopes (`apps/web/src/colorScopes.ts`):** Pure WebGL2 vertex-scatter & `256×1` FBO accumulation rendering real-time **Luma Waveform**, **RGB Parade**, **BT.709 Vectorscope** (with Skin-Tone I-line), and **256-Bin Histogram** with zero `glReadPixels`/`getImageData` CPU readback.
+- [x] **AI Shot-to-Shot Color Match (`apps/web/src/colorMatch.ts`):** On-demand reference frame analysis (`RGBA`/`BGRA`/`I420`/`NV12`) + parametric solver (`exposure`, `contrast`, `temperature`, `saturation`) applied atomically via `apply_color_grade` DSL/Undo transaction.
+- [x] **Multi-Cam Audio Sync (`apps/web/src/multicamSync.ts`):** Two-stage (`250Hz` coarse -> `2kHz` fine) zero-mean onset cross-correlation aligning 2–3 camera angles at `48kHz`, with one-tap **2-Up Split-Screen** and **Active-Speaker Auto-Switch** timeline assembly.
+- [x] **Client Review Mode (Schema + C++20 + API + Web UI):**
+  - Typed `ReviewMarker` + `reviewMarkers` & `add_review_marker` / `apply_color_grade` DSL ops synced across `packages/schema`, `engine/core`, `engine/serialization`, and `engine/dsl`.
+  - Passcode-protected, expiring share links (`POST /v1/reviews`, `GET /v1/reviews/:id`, `POST /v1/reviews/:id/markers`, `PATCH /v1/reviews/:id/markers/:markerId`) syncing client feedback directly back onto the timeline ruler (`⚑` pins) and `ClientReviewModal`.
+- [ ] **Next Targets:** Mobile Apps (`apps/mobile/` + Phase 0 NDK/Metal PoC), Tablet/iPad Landscape Studio UI, and production Postgres/Redis + GPU container deployment.
 
 ---
 

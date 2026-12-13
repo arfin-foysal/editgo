@@ -69,6 +69,12 @@ interface InspectorPanelProps {
   onCloudWhisperCaptions: (lang: 'en' | 'bn') => void;
   onExportEditgoBundle: () => void;
   onImportEditgoBundle: (file: File | undefined) => void;
+  hasColorReference: boolean;
+  colorReferenceLabel: string | null;
+  onSetColorReference: () => void;
+  onAutoMatchShotColor: () => void;
+  canMulticamSync: boolean;
+  onMulticamSync: (mode: 'split' | 'active_speaker') => void;
 }
 
 function BezierCurvePreview({ easing }: { easing: EasingKind }) {
@@ -128,6 +134,12 @@ export function InspectorPanel({
   onCloudWhisperCaptions,
   onExportEditgoBundle,
   onImportEditgoBundle,
+  hasColorReference,
+  colorReferenceLabel,
+  onSetColorReference,
+  onAutoMatchShotColor,
+  canMulticamSync,
+  onMulticamSync,
 }: InspectorPanelProps) {
   const [tab, setTab] = useState<InspectorTab>('transform');
   const [hslChannel, setHslChannel] = useState<HslChannel>('red');
@@ -279,6 +291,30 @@ export function InspectorPanel({
                 onChange={(e) => onUploadCubeLut(e.target.files?.[0])}
               />
             </label>
+          </div>
+          <div className="color-match-box">
+            <div style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 4 }}>
+              AI Shot-to-Shot Color Match {colorReferenceLabel ? `(${colorReferenceLabel})` : ''}
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                className="mini-btn"
+                style={{ flex: 1, justifyContent: 'center' }}
+                onClick={onSetColorReference}
+                title="Capture current frame as color reference"
+              >
+                Set Reference
+              </button>
+              <button
+                className="warm mini-btn"
+                style={{ flex: 1, justifyContent: 'center' }}
+                disabled={!hasColorReference}
+                onClick={onAutoMatchShotColor}
+                title="Match selected clip to reference shot"
+              >
+                Match Shot Color
+              </button>
+            </div>
           </div>
           {customLutName && (
             <div className="pill ok" style={{ marginBottom: 8 }}>
@@ -533,6 +569,30 @@ export function InspectorPanel({
                   onChange={(e) => onImportEditgoBundle(e.target.files?.[0])}
                 />
               </label>
+            </div>
+          </div>
+
+          <div style={{ borderTop: '1px solid var(--panel-border)', paddingTop: 8, marginBottom: 10 }}>
+            <h3 style={{ marginBottom: 6 }}>Multi-Cam Audio Sync (48kHz)</h3>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                className="mini-btn"
+                style={{ flex: 1, justifyContent: 'center' }}
+                disabled={!canMulticamSync}
+                onClick={() => onMulticamSync('split')}
+                title="Align camera angles via 48kHz cross-correlation into Split-Screen"
+              >
+                2-Up Split Sync
+              </button>
+              <button
+                className="warm mini-btn"
+                style={{ flex: 1, justifyContent: 'center' }}
+                disabled={!canMulticamSync}
+                onClick={() => onMulticamSync('active_speaker')}
+                title="Align camera angles & auto-cut by active speaker"
+              >
+                Active-Speaker Cut
+              </button>
             </div>
           </div>
 

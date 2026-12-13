@@ -31,8 +31,8 @@ function jsonResponse(res, status, data) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Review-Passcode',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
   });
   res.end(body);
 }
@@ -57,6 +57,7 @@ export function createApiServer() {
   const users = new Map(); // userId -> { id, email, provider, plan, credits }
   const tokens = new Map(); // token -> userId
   const projects = new Map(); // projectId -> { ownerId, projectId, revision, updatedAt, doc }
+  const reviewLinks = new Map(); // reviewId -> { id, ownerId, projectId, title, durationUs, canvas, passcodeHash, expiresAtMs, expiresAt, markers }
   const aiJobs = new Map(); // jobId -> { id, ownerId, status, cost, result, error }
   const aiHashCache = new Map(); // `${taskType}:${audioSha256}:${language}` -> result
   const idempotencyLedger = new Map(); // `${ownerId}:${idempotencyKey}` -> jobId
@@ -73,8 +74,8 @@ export function createApiServer() {
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
         'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-        'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Review-Passcode',
+        'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
       });
       res.end();
       return;
@@ -86,7 +87,7 @@ export function createApiServer() {
     try {
       // Health check
       if (req.method === 'GET' && path === '/v1/health') {
-        jsonResponse(res, 200, { ok: true, service: 'editgo-api', phase: 3 });
+        jsonResponse(res, 200, { ok: true, service: 'editgo-api', phase: 4 });
         return;
       }
 
@@ -136,6 +137,9 @@ export function createApiServer() {
         }
         for (const [jid, job] of aiJobs.entries()) {
           if (job.ownerId === user.id) aiJobs.delete(jid);
+        }
+        for (const [rid, rev] of reviewLinks.entries()) {
+          if (rev.ownerId === user.id) reviewLinks.delete(rid);
         }
         for (const [tok, uid] of tokens.entries()) {
           if (uid === user.id) tokens.delete(tok);
@@ -350,6 +354,149 @@ export function createApiServer() {
           return jsonResponse(res, 404, { error: 'Job not found' });
         }
         jsonResponse(res, 200, { job });
+        return;
+      }
+
+      // Phase 4: Client Review Mode — Create shareable review link
+      if (req.method === 'POST' && path === '/v1/reviews') {
+        const user = getAuthUser(req);
+        if (!user) return jsonResponse(res, 401, { error: 'Unauthorized' });
+        const body = await readJsonBody(req);
+        const projectId = String(body.projectId || '').trim();
+        if (!projectId) {
+          return jsonResponse(res, 400, { error: 'projectId is required' });
+        }
+        const expiresInHours = Math.max(1, Math.min(720, Number(body.expiresInHours || 72)));
+        const expiresAtMs = Date.now() + expiresInHours * 3600 * 1000;
+        const passcode = typeof body.passcode === 'string' ? body.passcode.trim() : '';
+        const passcodeHash = passcode
+          ? crypto.createHash('sha256').update(passcode).digest('hex')
+          : null;
+        const reviewId = `revlink_${crypto.randomBytes(6).toString('hex')}`;
+        const markers = Array.isArray(body.markers) ? body.markers : [];
+        const record = {
+          id: reviewId,
+          ownerId: user.id,
+          projectId,
+          title: String(body.title || 'Client Review Cut'),
+          durationUs: Number.isSafeInteger(body.durationUs) ? Math.max(0, body.durationUs) : 0,
+          canvas: body.canvas || { width: 1920, height: 1080, fps: 60 },
+          passcodeHash,
+          expiresAtMs,
+          expiresAt: new Date(expiresAtMs).toISOString(),
+          markers: markers.map((m) => ({ ...m })),
+        };
+        reviewLinks.set(reviewId, record);
+        jsonResponse(res, 200, {
+          reviewId,
+          sharePath: `?review=${reviewId}`,
+          expiresAt: record.expiresAt,
+          hasPasscode: Boolean(passcodeHash),
+          markers: record.markers,
+        });
+        return;
+      }
+
+      // Client Review Mode — Get or Post time-stamped markers
+      const reviewMatch = path.match(/^\/v1\/reviews\/([a-zA-Z0-9_-]+)$/);
+      const reviewMarkersMatch = path.match(/^\/v1\/reviews\/([a-zA-Z0-9_-]+)\/markers$/);
+      const reviewResolveMatch = path.match(/^\/v1\/reviews\/([a-zA-Z0-9_-]+)\/markers\/([a-zA-Z0-9_-]+)$/);
+
+      if (reviewMatch || reviewMarkersMatch) {
+        const reviewId = (reviewMatch || reviewMarkersMatch)[1];
+        const review = reviewLinks.get(reviewId);
+        if (!review) {
+          return jsonResponse(res, 404, { error: 'Review link not found' });
+        }
+        if (Date.now() > review.expiresAtMs) {
+          return jsonResponse(res, 410, { error: 'REVIEW_EXPIRED' });
+        }
+        if (review.passcodeHash) {
+          const supplied = String(
+            req.headers['x-review-passcode'] || url.searchParams.get('passcode') || '',
+          ).trim();
+          const suppliedHash = supplied
+            ? crypto.createHash('sha256').update(supplied).digest('hex')
+            : '';
+          if (suppliedHash !== review.passcodeHash) {
+            return jsonResponse(res, 401, { error: 'PASSCODE_REQUIRED', hasPasscode: true });
+          }
+        }
+
+        if (reviewMatch && req.method === 'GET') {
+          jsonResponse(res, 200, {
+            reviewId: review.id,
+            projectId: review.projectId,
+            title: review.title,
+            durationUs: review.durationUs,
+            canvas: review.canvas,
+            expiresAt: review.expiresAt,
+            hasPasscode: Boolean(review.passcodeHash),
+            markers: review.markers,
+          });
+          return;
+        }
+
+        if (reviewMarkersMatch && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          const timeUs = body.timeUs;
+          const comment = String(body.comment || '').trim();
+          const author = String(body.author || 'Client').trim() || 'Client';
+          if (!Number.isSafeInteger(timeUs) || timeUs < 0) {
+            return jsonResponse(res, 400, { error: 'timeUs must be a non-negative integer' });
+          }
+          if (!comment) {
+            return jsonResponse(res, 400, { error: 'comment is required' });
+          }
+          const marker = {
+            id: `rev_${crypto.randomBytes(5).toString('hex')}`,
+            timeUs,
+            author,
+            comment,
+            resolved: false,
+            createdAt: new Date().toISOString(),
+          };
+          review.markers.push(marker);
+
+          // Sync marker back into the stored cloud project if present
+          const proj = projects.get(review.projectId);
+          if (proj && proj.ownerId === review.ownerId) {
+            const existingMarkers = Array.isArray(proj.doc.reviewMarkers) ? proj.doc.reviewMarkers : [];
+            proj.doc = {
+              ...proj.doc,
+              reviewMarkers: [...existingMarkers, marker],
+            };
+          }
+
+          jsonResponse(res, 200, { marker, markers: review.markers });
+          return;
+        }
+      }
+
+      if (reviewResolveMatch && req.method === 'PATCH') {
+        const user = getAuthUser(req);
+        if (!user) return jsonResponse(res, 401, { error: 'Unauthorized' });
+        const [, reviewId, markerId] = reviewResolveMatch;
+        const review = reviewLinks.get(reviewId);
+        if (!review || review.ownerId !== user.id) {
+          return jsonResponse(res, 404, { error: 'Review link not found' });
+        }
+        const marker = review.markers.find((m) => m.id === markerId);
+        if (!marker) {
+          return jsonResponse(res, 404, { error: 'Marker not found' });
+        }
+        const body = await readJsonBody(req);
+        marker.resolved = Boolean(body.resolved);
+        const proj = projects.get(review.projectId);
+        if (proj && proj.ownerId === user.id && Array.isArray(proj.doc.reviewMarkers)) {
+          proj.doc = {
+            ...proj.doc,
+            reviewMarkers: proj.doc.reviewMarkers.map((m) =>
+              m.id === markerId ? { ...m, resolved: marker.resolved } : m,
+            ),
+          };
+        }
+        jsonResponse(res, 200, { marker, markers: review.markers });
         return;
       }
 

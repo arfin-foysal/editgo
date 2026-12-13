@@ -10,9 +10,22 @@ import {
 } from './audioEngine';
 import { probeCapabilities, type WebCapabilities } from './capabilities';
 import { InspectorPanel, type BenchmarkSummary } from './components/InspectorPanel';
+import { ClientReviewModal } from './components/ClientReviewModal';
 import { MediaBin, type MediaAssetItem } from './components/MediaBin';
 import { PreviewMonitor, type PreviewTelemetry } from './components/PreviewMonitor';
 import { TimelinePane } from './components/TimelinePane';
+import {
+  analyzeVideoFrameColorStats,
+  computeColorMatchGrade,
+  type FrameColorStats,
+} from './colorMatch';
+import { GpuScopeAnalyzer, type ScopeMode } from './colorScopes';
+import {
+  alignMulticamAngles,
+  buildMulticamActiveSpeakerClips,
+  buildMulticamSplitScreenLayout,
+  generateMulticamAnglePcm,
+} from './multicamSync';
 import {
   detectAudioBeatsUs,
   detectSilenceSegments,
@@ -62,10 +75,13 @@ import { WasmCoreBridge } from './wasmEngine';
 
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const scopeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const compositorRef = useRef<GpuCompositor | null>(null);
+  const scopeAnalyzerRef = useRef<GpuScopeAnalyzer | null>(null);
   const sessionRef = useRef(new WebTimelineSession());
   const assetTracksRef = useRef(new Map<string, DemuxedMp4Track>());
   const proxyTracksRef = useRef(new Map<string, DemuxedMp4Track>());
+  const assetAudioPcmsRef = useRef(new Map<string, StereoPcm48k>());
   const proxyWorkersRef = useRef(new Map<string, Worker>());
   const decoderPoolRef = useRef(new ScrubDecoderPool());
   const audioPcmRef = useRef<StereoPcm48k | null>(null);
@@ -81,6 +97,22 @@ export default function App() {
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [aspectPreset, setAspectPreset] = useState<AspectPreset>('16:9');
   const [safeZoneOn, setSafeZoneOn] = useState(false);
+  const [scopesOn, setScopesOn] = useState(false);
+  const [scopeMode, setScopeMode] = useState<ScopeMode>('waveform');
+  const [colorRefStats, setColorRefStats] = useState<{
+    label: string;
+    stats: FrameColorStats;
+  } | null>(null);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [isGuestReview, setIsGuestReview] = useState(false);
+  const [reviewPasscode, setReviewPasscode] = useState('');
+  const [reviewPasscodeRequired, setReviewPasscodeRequired] = useState(false);
+  const [activeReviewLink, setActiveReviewLink] = useState<{
+    reviewId: string;
+    sharePath: string;
+    expiresAt: string;
+    hasPasscode: boolean;
+  } | null>(null);
   const [copilotPrompt, setCopilotPrompt] = useState('');
   const [easingKind, setEasingKind] = useState<EasingKind>('ease_in_out');
   const [customLutName, setCustomLutName] = useState<string | null>(null);
@@ -119,6 +151,8 @@ export default function App() {
   const shuttleRateRef = useRef(1);
   const scrubBusyRef = useRef(false);
   const pendingScrubUsRef = useRef<number | null>(null);
+  const scopesOnRef = useRef(false);
+  const scopeModeRef = useRef<ScopeMode>('waveform');
 
   const syncUiFromSession = useCallback((syncWasm = false) => {
     const snap = sessionRef.current.snapshot();
@@ -230,6 +264,8 @@ export default function App() {
       for (const w of proxyWorkersRef.current.values()) w.terminate();
       proxyWorkersRef.current.clear();
       decoderPoolRef.current.disposeAll();
+      scopeAnalyzerRef.current?.destroy();
+      scopeAnalyzerRef.current = null;
       compositorRef.current?.destroy();
       compositorRef.current = null;
     };
@@ -293,6 +329,23 @@ export default function App() {
       }
 
       if (layers.length === 0 && evalState.textLayers.length === 0) return;
+      if (scopesOnRef.current && scopeAnalyzerRef.current && layers.length > 0) {
+        const primary = layers[0];
+        try {
+          const cloned = primary.frame.clone();
+          scopeAnalyzerRef.current.render(
+            {
+              frame: cloned,
+              colorGrade: primary.colorGrade,
+              hsl: primary.hsl,
+              lutIntensity: primary.lutIntensity,
+            },
+            scopeModeRef.current,
+          );
+        } catch {
+          // Scope render skipped if frame clone unsupported
+        }
+      }
       const gpuMs = comp.renderLayers(layers, evalState.textLayers);
 
       const avSyncOffsetMs =
@@ -408,6 +461,54 @@ export default function App() {
   useEffect(() => {
     audioEngineRef.current.setGain(audioMuted ? 0 : 1);
   }, [audioMuted]);
+
+  useEffect(() => {
+    scopesOnRef.current = scopesOn;
+    scopeModeRef.current = scopeMode;
+    if (!scopesOn) {
+      scopeAnalyzerRef.current?.destroy();
+      scopeAnalyzerRef.current = null;
+      return;
+    }
+    if (scopeCanvasRef.current && !scopeAnalyzerRef.current) {
+      try {
+        scopeAnalyzerRef.current = new GpuScopeAnalyzer(scopeCanvasRef.current);
+      } catch (err) {
+        setStatusNote(err instanceof Error ? err.message : String(err));
+      }
+    }
+    scheduleScrub(playheadRef.current);
+  }, [scopesOn, scopeMode, scheduleScrub]);
+
+  useEffect(() => {
+    const revId = new URLSearchParams(window.location.search).get('review');
+    if (!revId) return;
+    setIsGuestReview(true);
+    setReviewOpen(true);
+    void (async () => {
+      const res = await cloudClientRef.current.getReviewLink(revId);
+      if (res.status === 401) {
+        setReviewPasscodeRequired(true);
+        setActiveReviewLink({
+          reviewId: revId,
+          sharePath: `?review=${revId}`,
+          expiresAt: new Date().toISOString(),
+          hasPasscode: true,
+        });
+      } else if (res.ok && res.data) {
+        setActiveReviewLink({
+          reviewId: res.data.reviewId,
+          sharePath: `?review=${res.data.reviewId}`,
+          expiresAt: res.data.expiresAt,
+          hasPasscode: res.data.hasPasscode,
+        });
+        sessionRef.current.applyEdit((draft) => {
+          draft.reviewMarkers = res.data.markers;
+        });
+        syncUiFromSession(false);
+      }
+    })();
+  }, [syncUiFromSession]);
 
   const handleStepFrame = useCallback(
     (deltaFrames: number) => {
@@ -621,8 +722,9 @@ export default function App() {
         },
       ]);
 
+      const pcm = (await decodeAudioTo48kStereo(buf)) ?? generateSynthetic48kAudio(demuxed.durationUs);
+      assetAudioPcmsRef.current.set(assetId, pcm);
       if (!audioPcmRef.current) {
-        const pcm = (await decodeAudioTo48kStereo(buf)) ?? generateSynthetic48kAudio(demuxed.durationUs);
         audioPcmRef.current = pcm;
         await audioEngineRef.current.init();
         audioEngineRef.current.loadPcm(pcm);
@@ -707,6 +809,15 @@ export default function App() {
         appendKind: 'overlay',
         customAssetId: 'asset_pip1',
       });
+
+      // Attach realistic multi-cam audio angles with 180ms offset for Multi-Cam Audio Sync
+      const angleAPcm = generateMulticamAnglePcm(3_000_000, 'a', 0);
+      const angleBPcm = generateMulticamAnglePcm(3_000_000, 'b', 180_000);
+      assetAudioPcmsRef.current.set('asset_01', angleAPcm);
+      assetAudioPcmsRef.current.set('asset_pip1', angleBPcm);
+      audioPcmRef.current = angleAPcm;
+      audioEngineRef.current.loadPcm(angleAPcm);
+      setWaveformPeaks(computeWaveformPeaks(angleAPcm));
 
       sessionRef.current.applyEdit((draft) => {
         draft.assets['asset_aud1'] = {
@@ -1318,6 +1429,218 @@ export default function App() {
     }
   };
 
+  const decodeFrameForClip = async (clipId: string): Promise<VideoFrame | null> => {
+    const snap = sessionRef.current.snapshot();
+    const found = findClipInTimeline(snap, clipId);
+    if (!found) return null;
+    const trackData =
+      proxyTracksRef.current.get(found.clip.assetId) ??
+      assetTracksRef.current.get(found.clip.assetId);
+    if (!trackData) return null;
+    const localUs = Math.max(0, Math.min(found.clip.durationUs, playheadRef.current - found.clip.startUs));
+    const srcUs = found.clip.sourceInUs + Math.round(localUs * (found.clip.speed || 1));
+    return decoderPoolRef.current
+      .get(`analysis:${found.clip.assetId}`)
+      .decodeAt(trackData, srcUs);
+  };
+
+  const handleSetColorReference = async () => {
+    const snap = sessionRef.current.snapshot();
+    const targetId = selectedClipId ?? snap.tracks[0]?.clips[0]?.id;
+    if (!targetId) return;
+    const frame = await decodeFrameForClip(targetId);
+    if (!frame) {
+      setStatusNote('Unable to decode frame for Color Reference.');
+      return;
+    }
+    try {
+      const stats = await analyzeVideoFrameColorStats(frame);
+      setColorRefStats({ label: `${targetId} @ ${(playheadRef.current / 1_000_000).toFixed(2)}s`, stats });
+      setStatusNote(
+        `Captured Color Reference from ${targetId} (Luma ${(stats.meanLuma * 100).toFixed(0)}%, Warmth ${stats.warmth.toFixed(2)}).`,
+      );
+    } finally {
+      frame.close();
+    }
+  };
+
+  const handleAutoMatchShotColor = async () => {
+    if (!colorRefStats) return;
+    const snap = sessionRef.current.snapshot();
+    const targetId = selectedClipId ?? snap.tracks[0]?.clips[0]?.id;
+    if (!targetId) return;
+    const frame = await decodeFrameForClip(targetId);
+    if (!frame) {
+      setStatusNote('Unable to decode target clip frame for Color Match.');
+      return;
+    }
+    try {
+      const targetStats = await analyzeVideoFrameColorStats(frame);
+      const grade = computeColorMatchGrade(targetStats, colorRefStats.stats);
+      const batch = {
+        transactionId: `tx_cmatch_${Date.now()}`,
+        summary: `AI Shot Color Match (${targetId} -> ${colorRefStats.label})`,
+        commands: [{ op: 'apply_color_grade', clipId: targetId, ...grade }],
+      };
+      sessionRef.current.applyEdit((draft) => {
+        const found = findClipInTimeline(draft, targetId);
+        if (found) found.clip.colorGrade = grade;
+      });
+      if (wasmRef.current) {
+        wasmRef.current.applyDslJson(JSON.stringify(batch));
+      }
+      syncUiFromSession(false);
+      scheduleScrub(playheadRef.current);
+      setStatusNote(
+        `Matched ${targetId} to ${colorRefStats.label} (Exp ${grade.exposure}, Con ${grade.contrast}, Temp ${grade.temperature}).`,
+      );
+    } finally {
+      frame.close();
+    }
+  };
+
+  const handleMulticamSync = (mode: 'split' | 'active_speaker') => {
+    const videoAssets = mediaBin.filter((a) => a.spec.type === 'video').slice(0, 3);
+    if (videoAssets.length < 2) {
+      setStatusNote('Import or load at least 2 video clips to run Multi-Cam Audio Sync.');
+      return;
+    }
+    const angles = videoAssets.map((item) => ({
+      assetId: item.id,
+      label: item.name,
+      durationUs: item.spec.durationUs,
+      pcm: assetAudioPcmsRef.current.get(item.id) ?? generateSynthetic48kAudio(item.spec.durationUs),
+    }));
+    const matches = alignMulticamAngles(angles);
+
+    sessionRef.current.applyEdit((draft) => {
+      const mainTrk = draft.tracks.find((t) => t.kind === 'video');
+      const pipTrk = draft.tracks.find((t) => t.kind === 'overlay');
+      if (!mainTrk) return;
+
+      if (mode === 'split') {
+        const layout = buildMulticamSplitScreenLayout(angles, matches);
+        mainTrk.clips = layout.mainClips;
+        if (pipTrk) pipTrk.clips = layout.overlayClips;
+        mainTrk.transitions = [];
+      } else {
+        mainTrk.clips = buildMulticamActiveSpeakerClips(angles, matches);
+        if (pipTrk) pipTrk.clips = [];
+        mainTrk.transitions = [];
+      }
+    });
+
+    const firstId = sessionRef.current.snapshot().tracks[0]?.clips[0]?.id ?? null;
+    if (firstId) setSelectedClipId(firstId);
+    syncUiFromSession(true);
+    scheduleScrub(0);
+    const offsetSummary = matches
+      .slice(1)
+      .map((m) => `${m.assetId}: ${m.offsetUs >= 0 ? '+' : ''}${(m.offsetUs / 1000).toFixed(1)}ms (${Math.round(m.confidence * 100)}%)`)
+      .join(', ');
+    setStatusNote(
+      `Multi-Cam ${mode === 'split' ? 'Split-Screen' : 'Active-Speaker'} synced (${offsetSummary}).`,
+    );
+  };
+
+  const handleCreateReviewLink = async (passcode: string, expiresInHours: number) => {
+    const snap = sessionRef.current.snapshot();
+    const res = await cloudClientRef.current.createReviewLink({
+      projectId: snap.projectId,
+      title: snap.title,
+      durationUs: getTimelineDurationUs(snap),
+      canvas: snap.canvas,
+      passcode: passcode || undefined,
+      expiresInHours,
+      markers: snap.reviewMarkers ?? [],
+    });
+    if (res.ok && res.data) {
+      setActiveReviewLink({
+        reviewId: res.data.reviewId,
+        sharePath: res.data.sharePath,
+        expiresAt: res.data.expiresAt,
+        hasPasscode: res.data.hasPasscode,
+      });
+      setReviewPasscode(passcode);
+      setStatusNote(`Created Client Review link (${res.data.reviewId}).`);
+    } else {
+      setStatusNote(`Review link error: ${res.status}`);
+    }
+  };
+
+  const handleUnlockReview = async (passcode: string) => {
+    if (!activeReviewLink) return;
+    const res = await cloudClientRef.current.getReviewLink(activeReviewLink.reviewId, passcode);
+    if (res.ok && res.data) {
+      setReviewPasscode(passcode);
+      setReviewPasscodeRequired(false);
+      sessionRef.current.applyEdit((draft) => {
+        draft.reviewMarkers = res.data.markers;
+      });
+      syncUiFromSession(false);
+      setStatusNote('Unlocked Client Review cut.');
+    } else {
+      setStatusNote('Invalid review passcode.');
+    }
+  };
+
+  const handleAddReviewMarker = async (author: string, comment: string) => {
+    const timeUs = playheadRef.current;
+    if (activeReviewLink) {
+      const res = await cloudClientRef.current.addReviewMarker(
+        activeReviewLink.reviewId,
+        { timeUs, author, comment },
+        reviewPasscode,
+      );
+      if (res.ok && res.data?.markers) {
+        sessionRef.current.applyEdit((draft) => {
+          draft.reviewMarkers = res.data.markers;
+        });
+        syncUiFromSession(true);
+        setStatusNote(`Pinned review marker @ ${(timeUs / 1_000_000).toFixed(2)}s.`);
+        return;
+      }
+    }
+
+    const marker = {
+      id: `rev_${Date.now() % 100000}`,
+      timeUs,
+      author,
+      comment,
+      resolved: false,
+      createdAt: new Date().toISOString(),
+    };
+    sessionRef.current.applyEdit((draft) => {
+      draft.reviewMarkers = [...(draft.reviewMarkers ?? []), marker];
+    });
+    syncUiFromSession(true);
+    setStatusNote(`Pinned local review marker @ ${(timeUs / 1_000_000).toFixed(2)}s.`);
+  };
+
+  const handleResolveReviewMarker = async (markerId: string, resolved: boolean) => {
+    if (activeReviewLink && cloudUser) {
+      await cloudClientRef.current.resolveReviewMarker(activeReviewLink.reviewId, markerId, resolved);
+    }
+    sessionRef.current.applyEdit((draft) => {
+      draft.reviewMarkers = (draft.reviewMarkers ?? []).map((m) =>
+        m.id === markerId ? { ...m, resolved } : m,
+      );
+    });
+    syncUiFromSession(true);
+  };
+
+  const handleSyncReviewMarkers = async () => {
+    if (!activeReviewLink) return;
+    const res = await cloudClientRef.current.getReviewLink(activeReviewLink.reviewId, reviewPasscode);
+    if (res.ok && res.data) {
+      sessionRef.current.applyEdit((draft) => {
+        draft.reviewMarkers = res.data.markers;
+      });
+      syncUiFromSession(true);
+      setStatusNote(`Synced ${res.data.markers.length} review marker(s) from cloud.`);
+    }
+  };
+
   const handleRunBenchmark = async () => {
     const firstClip = timeline.tracks[0]?.clips[0];
     const mainTrack = firstClip ? assetTracksRef.current.get(firstClip.assetId) : null;
@@ -1459,7 +1782,7 @@ export default function App() {
     >
       <header className="topbar">
         <div className="brand">
-          <span className="brand-badge">PHASE 1 STUDIO</span>
+          <span className="brand-badge">PHASE 4 PRO STUDIO</span>
           <strong>EditGo NLE</strong>
           <span style={{ color: 'var(--muted)', fontSize: 12 }}>Rev #{timeline.revision}</span>
         </div>
@@ -1489,6 +1812,17 @@ export default function App() {
             title="Sync Project to Cloud"
           >
             {cloudSyncedRev > 0 ? `Synced #${cloudSyncedRev}` : 'Cloud Sync'}
+          </button>
+
+          <button
+            className={reviewOpen ? 'warm' : ''}
+            onClick={() => {
+              setIsGuestReview(false);
+              setReviewOpen(true);
+            }}
+            title="Client Review Mode & Time-Stamped Markers"
+          >
+            Review {(timeline.reviewMarkers?.length ?? 0) > 0 ? `(${timeline.reviewMarkers!.length})` : ''}
           </button>
 
           <select
@@ -1557,11 +1891,14 @@ export default function App() {
 
         <PreviewMonitor
           canvasRef={canvasRef}
+          scopeCanvasRef={scopeCanvasRef}
           canvasWidth={timeline.canvas.width}
           canvasHeight={timeline.canvas.height}
           hasClips={hasDecodeReadyClips}
           busyMessage={busyMessage}
           safeZoneOn={safeZoneOn}
+          scopesOn={scopesOn}
+          scopeMode={scopeMode}
           isPlaying={isPlaying}
           shuttleRate={shuttleRate}
           playheadUs={playheadUs}
@@ -1575,6 +1912,8 @@ export default function App() {
           onStepFrame={handleStepFrame}
           onShuttle={handleShuttle}
           onToggleSafeZone={() => setSafeZoneOn((s) => !s)}
+          onToggleScopes={() => setScopesOn((s) => !s)}
+          onChangeScopeMode={setScopeMode}
         />
 
         <InspectorPanel
@@ -1762,6 +2101,12 @@ export default function App() {
           onCloudWhisperCaptions={(lang) => void handleCloudWhisperCaptions(lang)}
           onExportEditgoBundle={handleExportEditgoBundle}
           onImportEditgoBundle={(f) => void handleImportEditgoBundle(f)}
+          hasColorReference={Boolean(colorRefStats)}
+          colorReferenceLabel={colorRefStats?.label ?? null}
+          onSetColorReference={() => void handleSetColorReference()}
+          onAutoMatchShotColor={() => void handleAutoMatchShotColor()}
+          canMulticamSync={mediaBin.filter((a) => a.spec.type === 'video').length >= 2}
+          onMulticamSync={handleMulticamSync}
         />
       </div>
 
@@ -1783,6 +2128,26 @@ export default function App() {
         onAddTextClip={handleAddTextClip}
         onAddTransition={handleAddTransition}
         onTrimStart={handleTrimStart}
+      />
+
+      <ClientReviewModal
+        isOpen={reviewOpen}
+        isGuestView={isGuestReview}
+        cloudSignedIn={Boolean(cloudUser)}
+        playheadUs={playheadUs}
+        markers={timeline.reviewMarkers ?? []}
+        activeReviewLink={activeReviewLink}
+        passcodeRequired={reviewPasscodeRequired}
+        onClose={() => setReviewOpen(false)}
+        onCreateLink={handleCreateReviewLink}
+        onUnlockReview={handleUnlockReview}
+        onAddMarker={handleAddReviewMarker}
+        onResolveMarker={handleResolveReviewMarker}
+        onSeekToMarker={(tUs) => {
+          setIsPlaying(false);
+          scheduleScrub(tUs);
+        }}
+        onSyncFromCloud={handleSyncReviewMarkers}
       />
 
       {syncConflict && (

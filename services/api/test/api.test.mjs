@@ -146,3 +146,55 @@ test('AI Copilot returns validated Safe Command DSL & bundles reject traversal',
     server.close();
   }
 });
+
+test('Client Review Mode supports passcode guard, time-stamped markers, and project sync', async () => {
+  const { server, baseUrl } = await startTestServer();
+  try {
+    const editor = new EditGoCloudClient(baseUrl);
+    await editor.signIn('director@editgo.app', 'google', 'pro');
+    await editor.syncProject('proj_sync_test', sampleTimeline(1), 0);
+
+    const created = await editor.createReviewLink({
+      projectId: 'proj_sync_test',
+      title: 'Cut v1',
+      durationUs: 5_000_000,
+      canvas: { width: 1080, height: 1920, fps: 60 },
+      passcode: '4242',
+      expiresInHours: 48,
+    });
+    assert.equal(created.status, 200);
+    assert.equal(created.data.hasPasscode, true);
+    const reviewId = created.data.reviewId;
+
+    const guest = new EditGoCloudClient(baseUrl);
+    const blocked = await guest.getReviewLink(reviewId);
+    assert.equal(blocked.status, 401);
+    assert.equal(blocked.data.error, 'PASSCODE_REQUIRED');
+
+    const unlocked = await guest.getReviewLink(reviewId, '4242');
+    assert.equal(unlocked.status, 200);
+    assert.equal(unlocked.data.title, 'Cut v1');
+
+    const posted = await guest.addReviewMarker(
+      reviewId,
+      { timeUs: 1_250_000, author: 'Client Maya', comment: 'Boost dialogue here' },
+      '4242',
+    );
+    assert.equal(posted.status, 200);
+    assert.equal(posted.data.markers.length, 1);
+    const markerId = posted.data.marker.id;
+
+    // Editor fetches project and sees synced review marker
+    const fetched = await editor.fetchProject('proj_sync_test');
+    assert.equal(fetched.status, 200);
+    assert.equal(fetched.data.timeline.reviewMarkers.length, 1);
+    assert.equal(fetched.data.timeline.reviewMarkers[0].comment, 'Boost dialogue here');
+
+    // Editor marks comment resolved
+    const resolved = await editor.resolveReviewMarker(reviewId, markerId, true);
+    assert.equal(resolved.status, 200);
+    assert.equal(resolved.data.marker.resolved, true);
+  } finally {
+    server.close();
+  }
+});

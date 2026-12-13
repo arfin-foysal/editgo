@@ -113,4 +113,36 @@ export class EditGoCloudClient {
       }),
     });
   }
+
+  async createReviewLink({ projectId, title, durationUs, canvas, passcode, expiresInHours = 72, markers = [] }) {
+    return this.request('/v1/reviews', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, title, durationUs, canvas, passcode, expiresInHours, markers }),
+    });
+  }
+
+  async getReviewLink(reviewId, passcode = '') {
+    return this.request(`/v1/reviews/${encodeURIComponent(reviewId)}`, {
+      method: 'GET',
+      headers: passcode ? { 'X-Review-Passcode': passcode } : {},
+    });
+  }
+
+  async addReviewMarker(reviewId, { timeUs, author, comment }, passcode = '') {
+    return this.request(`/v1/reviews/${encodeURIComponent(reviewId)}/markers`, {
+      method: 'POST',
+      headers: passcode ? { 'X-Review-Passcode': passcode } : {},
+      body: JSON.stringify({ timeUs, author, comment }),
+    });
+  }
+
+  async resolveReviewMarker(reviewId, markerId, resolved) {
+    return this.request(
+      `/v1/reviews/${encodeURIComponent(reviewId)}/markers/${encodeURIComponent(markerId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ resolved }),
+      },
+    );
+  }
 }

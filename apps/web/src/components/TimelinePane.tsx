@@ -80,6 +80,7 @@ export function TimelinePane({
   };
 
   const beatMarkers = timeline.beatMarkersUs ?? [];
+  const reviewMarkers = timeline.reviewMarkers ?? [];
   const mainClips = timeline.tracks.find((t) => t.kind === 'video')?.clips ?? [];
   const mainTransitions = timeline.tracks.find((t) => t.kind === 'video')?.transitions ?? [];
 
@@ -173,6 +174,21 @@ export function TimelinePane({
                   style={{ left: `${(bUs / 1_000_000) * pxPerSec}px` }}
                   title={`Beat ${(bUs / 1_000_000).toFixed(2)}s`}
                 />
+              ))}
+              {reviewMarkers.map((rm) => (
+                <button
+                  key={rm.id}
+                  type="button"
+                  className={`review-pin ${rm.resolved ? 'resolved' : ''}`}
+                  style={{ left: `${(rm.timeUs / 1_000_000) * pxPerSec}px` }}
+                  title={`${rm.author || 'Client'} @ ${(rm.timeUs / 1_000_000).toFixed(2)}s: ${rm.comment}`}
+                  onMouseDown={(e) => {
+                    e.stopPropagation();
+                    onScrub(rm.timeUs);
+                  }}
+                >
+                  ⚑
+                </button>
               ))}
             </div>
 

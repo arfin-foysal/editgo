@@ -103,6 +103,24 @@ bool parseClip(const JsonValue& val, core::Clip& out, std::string& err) {
     if (const auto* linkedVal = val.find("linkedClipId"); linkedVal && linkedVal->isString()) {
         out.linkedClipId = linkedVal->asString();
     }
+    if (const auto* cgVal = val.find("colorGrade"); cgVal && cgVal->isObject()) {
+        out.colorGrade.hasCustomValues = true;
+        if (const auto* v = cgVal->find("exposure"); v && v->isNumber()) {
+            out.colorGrade.exposure = std::clamp(v->asDouble(0.0), -1.0, 1.0);
+        }
+        if (const auto* v = cgVal->find("contrast"); v && v->isNumber()) {
+            out.colorGrade.contrast = std::clamp(v->asDouble(1.0), 0.5, 1.5);
+        }
+        if (const auto* v = cgVal->find("temperature"); v && v->isNumber()) {
+            out.colorGrade.temperature = std::clamp(v->asDouble(0.0), -1.0, 1.0);
+        }
+        if (const auto* v = cgVal->find("saturation"); v && v->isNumber()) {
+            out.colorGrade.saturation = std::clamp(v->asDouble(1.0), 0.0, 2.0);
+        }
+        if (const auto* v = cgVal->find("vignette"); v && v->isNumber()) {
+            out.colorGrade.vignette = std::clamp(v->asDouble(0.0), 0.0, 1.0);
+        }
+    }
     if (const auto* fxVal = val.find("effects"); fxVal && fxVal->isArray()) {
         for (const auto& item : fxVal->asArray()) {
             core::Effect fx;
@@ -340,6 +358,38 @@ bool parseTimelineJson(const std::string& jsonStr,
         }
     }
 
+    if (const auto* rmVal = root.find("reviewMarkers"); rmVal && rmVal->isArray()) {
+        for (const auto& rmObj : rmVal->asArray()) {
+            if (!rmObj.isObject()) {
+                outError = "ReviewMarker entry must be a JSON object";
+                return false;
+            }
+            const auto* idVal = rmObj.find("id");
+            const auto* commentVal = rmObj.find("comment");
+            if (!idVal || !idVal->isString() || idVal->asString().empty() ||
+                !commentVal || !commentVal->isString() || commentVal->asString().empty()) {
+                outError = "ReviewMarker requires non-empty 'id' and 'comment'";
+                return false;
+            }
+            core::ReviewMarker rm;
+            rm.id = idVal->asString();
+            rm.comment = commentVal->asString();
+            if (const auto* tVal = rmObj.find("timeUs"); tVal && tVal->isNumber()) {
+                rm.timeUs = std::max<int64_t>(0, tVal->asInt64(0));
+            }
+            if (const auto* aVal = rmObj.find("author"); aVal && aVal->isString()) {
+                rm.author = aVal->asString();
+            }
+            if (const auto* rVal = rmObj.find("resolved"); rVal && rVal->isBool()) {
+                rm.resolved = rVal->asBool(false);
+            }
+            if (const auto* cVal = rmObj.find("createdAt"); cVal && cVal->isString()) {
+                rm.createdAt = cVal->asString();
+            }
+            tl.reviewMarkers.push_back(std::move(rm));
+        }
+    }
+
     tl.normalizeKeyframes();
     out = std::move(tl);
     return true;
@@ -407,6 +457,15 @@ std::string serializeTimelineJson(const core::Timeline& timeline, bool pretty) {
             if (!clip.linkedClipId.empty()) {
                 cObj["linkedClipId"] = JsonValue(clip.linkedClipId);
             }
+            if (clip.colorGrade.hasCustomValues) {
+                JsonObject cgObj;
+                cgObj["exposure"] = JsonValue(clip.colorGrade.exposure);
+                cgObj["contrast"] = JsonValue(clip.colorGrade.contrast);
+                cgObj["temperature"] = JsonValue(clip.colorGrade.temperature);
+                cgObj["saturation"] = JsonValue(clip.colorGrade.saturation);
+                cgObj["vignette"] = JsonValue(clip.colorGrade.vignette);
+                cObj["colorGrade"] = JsonValue(std::move(cgObj));
+            }
 
             JsonArray fxArr;
             for (const auto& fx : clip.effects) {
@@ -456,6 +515,23 @@ std::string serializeTimelineJson(const core::Timeline& timeline, bool pretty) {
         tracksArr.push_back(JsonValue(std::move(tObj)));
     }
     root["tracks"] = JsonValue(std::move(tracksArr));
+
+    if (!timeline.reviewMarkers.empty()) {
+        JsonArray rmArr;
+        for (const auto& rm : timeline.reviewMarkers) {
+            JsonObject rmObj;
+            rmObj["id"] = JsonValue(rm.id);
+            rmObj["timeUs"] = JsonValue(rm.timeUs);
+            rmObj["author"] = JsonValue(rm.author);
+            rmObj["comment"] = JsonValue(rm.comment);
+            rmObj["resolved"] = JsonValue(rm.resolved);
+            if (!rm.createdAt.empty()) {
+                rmObj["createdAt"] = JsonValue(rm.createdAt);
+            }
+            rmArr.push_back(JsonValue(std::move(rmObj)));
+        }
+        root["reviewMarkers"] = JsonValue(std::move(rmArr));
+    }
 
     return stringifyJson(JsonValue(std::move(root)), pretty);
 }

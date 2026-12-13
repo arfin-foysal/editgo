@@ -1,3 +1,12 @@
+export interface ReviewMarkerDto {
+  id: string;
+  timeUs: number;
+  author: string;
+  comment: string;
+  resolved: boolean;
+  createdAt: string;
+}
+
 export interface CloudUser {
   id: string;
   email: string;
@@ -71,4 +80,47 @@ export class EditGoCloudClient {
       creditsRemaining: number;
     }>
   >;
+  createReviewLink(params: {
+    projectId: string;
+    title: string;
+    durationUs: number;
+    canvas: Record<string, unknown>;
+    passcode?: string;
+    expiresInHours?: number;
+    markers?: Array<Partial<ReviewMarkerDto> | Record<string, unknown>>;
+  }): Promise<
+    CloudResponse<{
+      reviewId: string;
+      sharePath: string;
+      expiresAt: string;
+      hasPasscode: boolean;
+      markers: ReviewMarkerDto[];
+    }>
+  >;
+  getReviewLink(
+    reviewId: string,
+    passcode?: string,
+  ): Promise<
+    CloudResponse<{
+      reviewId: string;
+      projectId: string;
+      title: string;
+      durationUs: number;
+      canvas: { width: number; height: number; fps: number };
+      expiresAt: string;
+      hasPasscode: boolean;
+      markers: ReviewMarkerDto[];
+      error?: string;
+    }>
+  >;
+  addReviewMarker(
+    reviewId: string,
+    marker: { timeUs: number; author: string; comment: string },
+    passcode?: string,
+  ): Promise<CloudResponse<{ marker: ReviewMarkerDto; markers: ReviewMarkerDto[] }>>;
+  resolveReviewMarker(
+    reviewId: string,
+    markerId: string,
+    resolved: boolean,
+  ): Promise<CloudResponse<{ marker: ReviewMarkerDto; markers: ReviewMarkerDto[] }>>;
 }

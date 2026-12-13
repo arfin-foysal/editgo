@@ -67,6 +67,27 @@ export function compilePromptToDsl(promptText, context = {}) {
     summaryParts.push('split clip at playhead');
   }
 
+  if (lower.includes('exposure') || lower.includes('bright') || lower.includes('grade')) {
+    commands.push({
+      op: 'apply_color_grade',
+      clipId: targetClipId,
+      exposure: 0.15,
+      contrast: 1.08,
+      saturation: 1.1,
+    });
+    summaryParts.push('applied balanced exposure/contrast grade');
+  }
+
+  if (lower.includes('review') || lower.includes('note') || lower.includes('marker')) {
+    commands.push({
+      op: 'add_review_marker',
+      timeUs: Math.max(0, playheadUs),
+      author: 'Copilot',
+      comment: prompt.slice(0, 120) || 'Review marker',
+    });
+    summaryParts.push('added review marker at playhead');
+  }
+
   // Fallback safe enhancement if prompt didn't match specific keywords
   if (commands.length === 0) {
     commands.push({

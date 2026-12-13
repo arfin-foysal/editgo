@@ -1,5 +1,6 @@
 import type { RefObject } from 'react';
 import type { WebCapabilities } from '../capabilities';
+import type { ScopeMode } from '../colorScopes';
 
 export interface PreviewTelemetry {
   backend: string;
@@ -15,11 +16,14 @@ export interface PreviewTelemetry {
 
 interface PreviewMonitorProps {
   canvasRef: RefObject<HTMLCanvasElement | null>;
+  scopeCanvasRef: RefObject<HTMLCanvasElement | null>;
   canvasWidth: number;
   canvasHeight: number;
   hasClips: boolean;
   busyMessage: string | null;
   safeZoneOn: boolean;
+  scopesOn: boolean;
+  scopeMode: ScopeMode;
   isPlaying: boolean;
   shuttleRate: number;
   playheadUs: number;
@@ -30,15 +34,20 @@ interface PreviewMonitorProps {
   onStepFrame: (deltaFrames: number) => void;
   onShuttle: (dir: -1 | 0 | 1) => void;
   onToggleSafeZone: () => void;
+  onToggleScopes: () => void;
+  onChangeScopeMode: (mode: ScopeMode) => void;
 }
 
 export function PreviewMonitor({
   canvasRef,
+  scopeCanvasRef,
   canvasWidth,
   canvasHeight,
   hasClips,
   busyMessage,
   safeZoneOn,
+  scopesOn,
+  scopeMode,
   isPlaying,
   shuttleRate,
   playheadUs,
@@ -49,6 +58,8 @@ export function PreviewMonitor({
   onStepFrame,
   onShuttle,
   onToggleSafeZone,
+  onToggleScopes,
+  onChangeScopeMode,
 }: PreviewMonitorProps) {
   return (
     <section className="nle-pane preview-pane">
@@ -56,13 +67,22 @@ export function PreviewMonitor({
         <span>
           Preview Monitor ({canvasWidth}×{canvasHeight})
         </span>
-        <button
-          className={`mini-btn ${safeZoneOn ? 'active' : ''}`}
-          onClick={onToggleSafeZone}
-          title="Toggle TikTok / Reels / Shorts Safe-Zone Overlay"
-        >
-          Safe-Zone {safeZoneOn ? 'ON' : 'OFF'}
-        </button>
+        <div style={{ display: 'flex', gap: 6 }}>
+          <button
+            className={`mini-btn ${scopesOn ? 'active' : ''}`}
+            onClick={onToggleScopes}
+            title="Toggle Pro Color Scopes (Waveform / Parade / Vectorscope / Histogram)"
+          >
+            Scopes {scopesOn ? 'ON' : 'OFF'}
+          </button>
+          <button
+            className={`mini-btn ${safeZoneOn ? 'active' : ''}`}
+            onClick={onToggleSafeZone}
+            title="Toggle TikTok / Reels / Shorts Safe-Zone Overlay"
+          >
+            Safe-Zone {safeZoneOn ? 'ON' : 'OFF'}
+          </button>
+        </div>
       </div>
 
       <div className="preview-stage">
@@ -147,6 +167,35 @@ export function PreviewMonitor({
         <span className="pill">FPS: {telemetry.fps}</span>
         {telemetry.heapMb !== null && <span className="pill">Heap: {telemetry.heapMb}MB</span>}
       </div>
+
+      {scopesOn && (
+        <div className="scopes-dock" aria-label="Pro Color Scopes">
+          <div className="scopes-toolbar">
+            <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--muted)' }}>
+              PRO COLOR SCOPES (ZERO-COPY GPU)
+            </span>
+            <div style={{ display: 'flex', gap: 4 }}>
+              {(
+                [
+                  { id: 'waveform', label: 'Waveform' },
+                  { id: 'parade', label: 'RGB Parade' },
+                  { id: 'vectorscope', label: 'Vectorscope' },
+                  { id: 'histogram', label: 'Histogram' },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  className={`mini-btn ${scopeMode === m.id ? 'active' : ''}`}
+                  onClick={() => onChangeScopeMode(m.id)}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <canvas ref={scopeCanvasRef} width={360} height={132} className="scope-canvas" />
+        </div>
+      )}
     </section>
   );
 }

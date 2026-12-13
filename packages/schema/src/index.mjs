@@ -37,9 +37,11 @@ export const DSL_OPS = Object.freeze([
   'split_clip',
   'set_clip_speed',
   'apply_lut',
+  'apply_color_grade',
   'add_adjustment_layer',
   'detect_and_trim_silence',
   'generate_captions',
+  'add_review_marker',
 ]);
 
 function isPlainObject(v) {
@@ -177,6 +179,29 @@ export function validateTimeline(timeline, options = {}) {
     }
   }
 
+  if (timeline.reviewMarkers !== undefined) {
+    if (!Array.isArray(timeline.reviewMarkers)) {
+      errors.push('reviewMarkers must be an array');
+    } else {
+      for (let mi = 0; mi < timeline.reviewMarkers.length; mi++) {
+        const m = timeline.reviewMarkers[mi];
+        if (!isPlainObject(m) || typeof m.id !== 'string' || m.id.length === 0) {
+          errors.push(`reviewMarkers[${mi}] missing valid id`);
+          continue;
+        }
+        if (!isNonNegativeSafeInt(m.timeUs)) {
+          errors.push(`reviewMarkers[${mi}].timeUs must be non-negative integer microseconds`);
+        }
+        if (typeof m.comment !== 'string' || m.comment.length === 0) {
+          errors.push(`reviewMarkers[${mi}].comment must be a non-empty string`);
+        }
+        if (m.resolved !== undefined && typeof m.resolved !== 'boolean') {
+          errors.push(`reviewMarkers[${mi}].resolved must be a boolean`);
+        }
+      }
+    }
+  }
+
   return errors.length === 0 ? { ok: true } : { ok: false, errors };
 }
 
@@ -202,5 +227,6 @@ export function validateDslBatch(payload) {
       }
     });
   }
+
   return errors.length === 0 ? { ok: true } : { ok: false, errors };
 }

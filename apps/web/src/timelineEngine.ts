@@ -125,6 +125,15 @@ export interface AssetSpec {
   colorTransfer: string;
 }
 
+export interface ReviewMarkerSpec {
+  id: string;
+  timeUs: number;
+  author?: string;
+  comment: string;
+  resolved?: boolean;
+  createdAt?: string;
+}
+
 export interface TimelineDoc {
   schemaVersion: '1.0.0';
   projectId: string;
@@ -140,6 +149,7 @@ export interface TimelineDoc {
   assets: Record<string, AssetSpec>;
   tracks: TrackSpec[];
   beatMarkersUs?: number[];
+  reviewMarkers?: ReviewMarkerSpec[];
 }
 
 export const DEFAULT_COLOR_GRADE: ColorGradeSpec = {
@@ -245,6 +255,7 @@ export function createInitialTimeline(): TimelineDoc {
       { id: 'trk_aud1', kind: 'audio', isMagnetic: false, clips: [] },
     ],
     beatMarkersUs: [],
+    reviewMarkers: [],
   };
 }
 
